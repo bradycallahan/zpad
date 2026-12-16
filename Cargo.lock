@@ -5400,6 +5400,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-segmentation",
+ "windows-sys 0.59.0",
  "zpad-core",
  "zpad-highlight",
  "zpad-session",

@@ -51,3 +51,43 @@ pub fn apply_window_chrome(handle: &dyn Window, border_color: Color, rounded: bo
 
 #[cfg(not(windows))]
 pub fn apply_window_chrome(_handle: &dyn Window, _border_color: Color, _rounded: bool) {}
+
+/// Send `path` to the Windows Recycle Bin (`SHFileOperationW`), or unlink on other OSes.
+#[cfg(windows)]
+pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+
+    let wide_double_null: Vec<u16> = OsStr::new(path.as_os_str())
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect();
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide_double_null.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+
+    // SAFETY: `wide_double_null` is double-NUL terminated UTF-16 and outlives `SHFileOperationW`.
+    let rc = unsafe { SHFileOperationW(&raw mut op) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("Windows Shell Recycle Bin error (code {rc})"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| e.to_string())
+}

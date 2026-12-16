@@ -23,7 +23,7 @@
 - [x] **Zero-Friction Scratchpad Persistence** (untitled & dirty tabs restore automatically across restarts via `zpad-session`)
 - [x] **Portable Mode** (`zpad.portable` / `portable.txt` next to `zpad.exe`)
 - [x] **Recent Files History** (`File -> Recent Files`, persisted in `config.json`)
-- [ ] **Rename / Move File on Disk** & **Move to Recycle Bin**
+- [x] **Rename / Move File on Disk** (`File -> Rename on Disk...`) & **Move to Recycle Bin** (`File -> Move to Recycle Bin...` via Windows `SHFileOperationW`)
 - [x] **External File Change Watcher** (detects external disk mtime/size changes on focus with non-modal `[Reload from Disk]` / `[Ignore]` banner)
 - [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
 - [~] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`; `--wait` modal block pending)
@@ -40,7 +40,7 @@
 - [x] **Full Screen (`F11`)** & **Distraction-Free / Post-It Mode (`F12`)**
 - [x] **Split View (`F8`)** — dual side-by-side independent editor panes with per-pane scroll and focus indicator
 - [x] **Tab Context Menu** (right-click tab for Close, Close Others, Close Right/Left, Split View, Copy Path, Open Folder; middle-click close & dirty-file save prompt)
-- [ ] **Tab Drag Reordering & Pinning**
+- [x] **Tab Drag Reordering & Pinning** (drag tabs horizontally to reorder; right-click to `Pin Tab` / `Unpin Tab`)
 
 ---
 
@@ -84,8 +84,8 @@
 - [x] **Find in Files** (directory + extension filter search feeding Search Results drawer)
 - [x] **Go to Line (`Ctrl+G`)** & **Go to Matching Brace (`Ctrl+B`)**
 - [x] **Bookmarks**: Toggle (`Ctrl+F2` / gutter click), Next/Prev (`F2` / `Shift+F2`), Clear, Copy, Cut, Delete, Keep Only Bookmarked, Inverse Bookmarks
-- [ ] **Incremental Search Bar** (`Ctrl+Alt+I`) & **Multi-Style Token Marking (`Mark All`)**
-- [ ] **Find-in-Files Replace in Files** (with backup/undo confirmation)
+- [x] **Incremental Search Bar** (`Ctrl+Alt+I`) & **Multi-Style Token Marking (`Mark All` / `Clear Marks`)**
+- [x] **Find-in-Files Replace in Files** (with pre-write match count confirmation & auto-reload of open tabs)
 
 ---
 
@@ -96,7 +96,7 @@
 - [x] **Show Whitespace** (`·` / `→`) & **Show End of Line** (`CRLF` / `LF` markers) (`Alt+Z`)
 - [x] **Document Summary** (`Words`, `Characters`, `Non-space chars`, `Lines`, `Bytes`)
 - [x] **Command Palette (`Ctrl+Shift+P`)**
-- [ ] **Soft Word Wrap** (with visual wrap-continuation layout & cursor mapping)
+- [x] **Soft Word Wrap** (`Alt+W` / `View -> Word Wrap`, persisted in `config.json`)
 - [ ] **Code Folding** (brace/indent folding margins)
 - [ ] **Document Map** (miniature overview strip for large logs)
 - [~] **Hex Viewer / Editor Mode** (virtualized `HexView` offset + 16-byte hex + ASCII pane shipped; byte-level hex editing pending)
@@ -112,15 +112,15 @@
 - [x] **ASCII ↔ Hex Conversion**
 - [x] **JSON Pretty-Print / Minify** & **XML Pretty-Print / Minify**
 - [x] **Cryptographic Hash Tools** (`MD5`, `SHA-1`, `SHA-256`, `SHA-512` of text/selection copied to clipboard)
-- [ ] **Side-by-Side Diff Upgrades**: Character-level inline diff highlights & synchronized dual scrolling (basic side-by-side Compare is `[x]`)
+- [x] **Side-by-Side Diff Upgrades**: Character-level inline diff highlights & single-scroll synchronized comparison view
 
 ---
 
 ## 8. Automation, Settings & Windows Shell Integration
 
-- [ ] **Macro Record / Playback / Run Multiple Times**
-- [~] **Preferences Dialog & Persistent `config.json`** (font size, tab width `2/4/8`, auto-indent, markers, default EOL, theme, recent files via `Ctrl+,` shipped; font family picker pending)
-- [ ] **Shortcut Mapper** (view/customize bindings)
+- [x] **Macro Record / Playback / Run Multiple Times** (`Ctrl+Shift+R`, `F6`, `Shift+F6` / `Tools -> Macro`)
+- [x] **Preferences Dialog & Persistent `config.json`** (font size, monospace font family picker, word wrap, tab width `2/4/8`, auto-indent, markers, default EOL, window geometry, theme, recent files via `Ctrl+,`)
+- [~] **Shortcut Mapper** (`View -> Shortcut Mapper...` searchable reference modal shipped; custom key rebinding pending)
 - [ ] **Windows 11 Context Menu (`Edit with Zpad`)** (`IExplorerCommand` COM DLL + MSIX Sparse Package)
 - [ ] **Multi-GB Paged / Sparse-Index Storage Mode** (chunked `File::seek_read` + background `memchr` line index)
 

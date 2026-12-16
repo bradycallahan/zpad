@@ -1,6 +1,6 @@
 //! Search and replace engine over rope buffers and disk directories.
 
-use crate::encoding::decode_bytes;
+use crate::encoding::{decode_bytes, encode_text};
 use crop::Rope;
 use memchr::memmem;
 use regex::RegexBuilder;
@@ -30,10 +30,19 @@ pub struct DiskSearchHit {
     pub preview: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceInFilesReport {
+    pub files_modified: usize,
+    pub replacements: usize,
+    pub modified_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Error)]
 pub enum SearchError {
     #[error("Invalid regular expression: {0}")]
     InvalidRegex(#[from] regex::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// Find all matches of `query` inside `rope`.
@@ -172,6 +181,109 @@ pub fn find_in_files(
     }
 
     Ok(hits)
+}
+
+/// Preview or execute search-and-replace across matching text files under `dir`.
+///
+/// When `dry_run` is `true`, counts files and replacements without modifying disk files.
+/// Preserves each file's detected encoding and line ending when writing replacements.
+pub fn replace_in_files(
+    dir: &Path,
+    query: &str,
+    replacement: &str,
+    ext_filter: Option<&str>,
+    opts: &SearchOptions,
+    dry_run: bool,
+) -> Result<ReplaceInFilesReport, SearchError> {
+    if query.is_empty() || !dir.is_dir() {
+        return Ok(ReplaceInFilesReport {
+            files_modified: 0,
+            replacements: 0,
+            modified_paths: Vec::new(),
+        });
+    }
+    let re = build_regex(query, opts)?;
+    let exts: Vec<String> = ext_filter
+        .unwrap_or("")
+        .split([',', ';', ' '])
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('.')
+                .trim_start_matches("*.")
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut files_modified = 0usize;
+    let mut replacements = 0usize;
+    let mut modified_paths = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | "node_modules" | ".hg" | ".svn"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !exts.is_empty() {
+                let matches_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|want| want == &e.to_lowercase()));
+                if !matches_ext {
+                    continue;
+                }
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > 25 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes[..bytes.len().min(4096)].contains(&0) {
+                continue;
+            }
+            let decoded = decode_bytes(&bytes);
+            let count = re.find_iter(&decoded.text).count();
+            if count == 0 {
+                continue;
+            }
+            replacements += count;
+            files_modified += 1;
+            modified_paths.push(path.clone());
+            if !dry_run {
+                let updated = if opts.regex {
+                    re.replace_all(&decoded.text, replacement).into_owned()
+                } else {
+                    re.replace_all(&decoded.text, regex::NoExpand(replacement))
+                        .into_owned()
+                };
+                let encoded = encode_text(&updated, decoded.encoding, decoded.line_ending);
+                fs::write(&path, encoded)?;
+            }
+        }
+    }
+
+    Ok(ReplaceInFilesReport {
+        files_modified,
+        replacements,
+        modified_paths,
+    })
 }
 
 /// Extract the identifier/word around `byte_offset` (used by `Ctrl+F3` Volatile Find).

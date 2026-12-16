@@ -174,6 +174,22 @@ impl Document {
         Ok(())
     }
 
+    /// Update `path`, `title`, and disk timestamp after renaming the file on disk.
+    pub fn set_path_on_rename(&mut self, new_path: impl AsRef<Path>) {
+        let path_ref = new_path.as_ref();
+        self.path = Some(path_ref.to_path_buf());
+        if let Some(name) = path_ref.file_name() {
+            self.title = name.to_string_lossy().into_owned();
+        }
+        self.disk_stamp = read_disk_stamp(path_ref);
+    }
+
+    /// Detach the backing disk path after moving the file to Trash / Recycle Bin.
+    pub fn detach_deleted_path(&mut self) {
+        self.path = None;
+        self.disk_stamp = None;
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }

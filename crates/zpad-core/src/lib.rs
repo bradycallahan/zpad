@@ -9,11 +9,12 @@ pub mod history;
 pub mod search;
 pub mod transforms;
 
-pub use diff::{DiffReport, DiffRow, DiffTag, diff_texts};
+pub use diff::{DiffReport, DiffRow, DiffSegment, DiffTag, diff_texts};
 pub use document::{ColumnEditorMode, ColumnNumberFormat, CursorPosition, Document, DocumentError};
 pub use encoding::{LineEnding, TextEncoding};
 pub use search::{
-    DiskSearchHit, SearchError, SearchMatch, SearchOptions, find_in_files, word_at_byte,
+    DiskSearchHit, ReplaceInFilesReport, SearchError, SearchMatch, SearchOptions, find_in_files,
+    replace_in_files, word_at_byte,
 };
 pub use transforms::{
     CaseMode, HashAlgorithm, SortMode, SummaryStats, TransformError, compute_hash,
@@ -300,5 +301,45 @@ mod tests {
         assert_eq!(doc.text(), "08a\n10b\n12c\n14d\n");
         assert!(doc.undo());
         assert_eq!(doc.text(), "a\nb\nc\nd\n");
+    }
+
+    #[test]
+    fn inline_diff_and_replace_in_files() {
+        let rep = diff_texts("let x = 1;\n", "let x = 42;\n");
+        assert_eq!(rep.rows.len(), 1);
+        assert_eq!(rep.rows[0].tag, DiffTag::Replace);
+        assert!(
+            rep.rows[0]
+                .left_segments
+                .iter()
+                .any(|s| s.changed && s.text == "1")
+        );
+        assert!(
+            rep.rows[0]
+                .right_segments
+                .iter()
+                .any(|s| s.changed && s.text == "42")
+        );
+
+        let dir = std::env::temp_dir().join(format!("zpad-rif-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("sample.rs");
+        std::fs::write(&f, b"fn old_name() {}\r\n").unwrap();
+
+        let opts = SearchOptions {
+            case_sensitive: true,
+            regex: false,
+            whole_word: true,
+        };
+        let dry = replace_in_files(&dir, "old_name", "new_name", Some("rs"), &opts, true).unwrap();
+        assert_eq!(dry.files_modified, 1);
+        assert_eq!(dry.replacements, 1);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn old_name() {}\r\n");
+
+        let wet = replace_in_files(&dir, "old_name", "new_name", Some("rs"), &opts, false).unwrap();
+        assert_eq!(wet.replacements, 1);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn new_name() {}\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

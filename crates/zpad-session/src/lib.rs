@@ -51,8 +51,10 @@ pub const MAX_RECENT_FILES: usize = 15;
 #[serde(default)]
 pub struct AppConfig {
     pub font_size: f32,
+    pub font_family: String,
     pub tab_width: usize,
     pub auto_indent: bool,
+    pub word_wrap: bool,
     pub show_whitespace: bool,
     pub show_eol: bool,
     pub default_line_ending: LineEnding,
@@ -65,8 +67,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             font_size: 14.0,
+            font_family: "Cascadia Mono".to_owned(),
             tab_width: 4,
             auto_indent: true,
+            word_wrap: false,
             show_whitespace: false,
             show_eol: false,
             #[cfg(windows)]

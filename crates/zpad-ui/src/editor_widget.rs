@@ -94,6 +94,33 @@ pub enum EditorEvent {
     Zoom(i8),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WrapSegment {
+    start_byte: usize,
+    end_byte: usize,
+    start_col: usize,
+}
+
+/// Curated monospace font families offered in Preferences.
+pub const EDITOR_FONT_FAMILIES: [&str; 5] = [
+    "Cascadia Mono",
+    "Consolas",
+    "JetBrains Mono",
+    "Courier New",
+    "System Monospace",
+];
+
+/// Map a configured font name to an `iced::Font`.
+pub fn resolve_editor_font(name: &str) -> Font {
+    match name {
+        "Cascadia Mono" => Font::with_name("Cascadia Mono"),
+        "Consolas" => Font::with_name("Consolas"),
+        "JetBrains Mono" => Font::with_name("JetBrains Mono"),
+        "Courier New" => Font::with_name("Courier New"),
+        _ => Font::MONOSPACE,
+    }
+}
+
 #[derive(Debug)]
 struct EditorViewState {
     scroll_line: f32,
@@ -107,6 +134,7 @@ struct EditorViewState {
     modifiers: keyboard::Modifiers,
     cell_width: f32,
     measured_font_size: f32,
+    measured_font_family: String,
     blink_epoch: Instant,
     now: Instant,
     window_focused: bool,
@@ -130,6 +158,7 @@ impl Default for EditorViewState {
             modifiers: keyboard::Modifiers::empty(),
             cell_width: 8.4,
             measured_font_size: 0.0,
+            measured_font_family: String::new(),
             blink_epoch: now,
             now,
             window_focused: true,
@@ -145,14 +174,17 @@ pub struct EditorView<'a, Message> {
     palette: ZpadPalette,
     syntax_theme: &'a str,
     font_size: f32,
+    font_family: &'a str,
     tab_width: usize,
     focused: bool,
+    word_wrap: bool,
     show_whitespace: bool,
     show_eol: bool,
     syntax_lang: &'a SyntaxLanguage,
     highlight_cache: &'a RefCell<HighlightCache>,
     matches: &'a [SearchMatch],
     active_match: Option<usize>,
+    marked_ranges: &'a [(usize, usize, u8)],
     on_event: Box<dyn Fn(EditorEvent) -> Message + 'a>,
 }
 
@@ -163,14 +195,17 @@ impl<'a, Message> EditorView<'a, Message> {
         palette: ZpadPalette,
         syntax_theme: &'a str,
         font_size: f32,
+        font_family: &'a str,
         tab_width: usize,
         focused: bool,
+        word_wrap: bool,
         show_whitespace: bool,
         show_eol: bool,
         syntax_lang: &'a SyntaxLanguage,
         highlight_cache: &'a RefCell<HighlightCache>,
         matches: &'a [SearchMatch],
         active_match: Option<usize>,
+        marked_ranges: &'a [(usize, usize, u8)],
         on_event: impl Fn(EditorEvent) -> Message + 'a,
     ) -> Self {
         Self {
@@ -178,16 +213,23 @@ impl<'a, Message> EditorView<'a, Message> {
             palette,
             syntax_theme,
             font_size,
+            font_family,
             tab_width: tab_width.clamp(1, 16),
             focused,
+            word_wrap,
             show_whitespace,
             show_eol,
             syntax_lang,
             highlight_cache,
             matches,
             active_match,
+            marked_ranges,
             on_event: Box::new(on_event),
         }
+    }
+
+    fn editor_font(&self) -> Font {
+        resolve_editor_font(self.font_family)
     }
 
     fn line_height_px(&self) -> f32 {
@@ -198,6 +240,12 @@ impl<'a, Message> EditorView<'a, Message> {
         let digits = self.doc.line_count().max(10).ilog10() as usize + 1;
         let col_digits = digits.max(3) as f32;
         (BOOKMARK_MARGIN_W + col_digits * cell_width + 14.0).ceil()
+    }
+
+    fn wrap_cols_for_width(&self, total_width: f32, cell_width: f32) -> usize {
+        let gutter_w = self.gutter_width(cell_width);
+        let text_w = (total_width - gutter_w - 14.0 - SCROLLBAR_WIDTH).max(cell_width * 12.0);
+        (text_w / cell_width.max(4.0)).floor().max(12.0) as usize
     }
 }
 
@@ -224,13 +272,16 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         let state = tree.state.downcast_mut::<EditorViewState>();
-        if (state.measured_font_size - self.font_size).abs() > 0.05 {
+        let font = self.editor_font();
+        if (state.measured_font_size - self.font_size).abs() > 0.05
+            || state.measured_font_family != self.font_family
+        {
             let probe = Renderer::Paragraph::with_text(Text {
                 content: "0000000000",
                 bounds: Size::new(10_000.0, 200.0),
                 size: Pixels(self.font_size),
                 line_height: text::LineHeight::Absolute(Pixels(self.line_height_px())),
-                font: Font::MONOSPACE,
+                font,
                 align_x: text::Alignment::Left,
                 align_y: alignment::Vertical::Top,
                 shaping: text::Shaping::Basic,
@@ -240,6 +291,7 @@ where
             if w > 1.0 {
                 state.cell_width = w / 10.0;
                 state.measured_font_size = self.font_size;
+                state.measured_font_family = self.font_family.to_owned();
             }
         }
 
@@ -264,18 +316,25 @@ where
                 state.scroll_line = (cur_line + 1.0 - visible_lines).max(0.0);
             }
 
-            let gutter_w = self.gutter_width(state.cell_width);
-            let text_w = (size.width - gutter_w - SCROLLBAR_WIDTH - 16.0).max(40.0);
-            let line_idx = pos.line - 1;
-            let (la, _) = self.doc.line_content_range(line_idx);
-            let line_prefix = self.doc.rope().byte_slice(la..cursor_byte).to_string();
-            let visual_col = visual_column_of(&line_prefix, self.tab_width);
-            let caret_x = visual_col as f32 * state.cell_width;
-            if caret_x < state.scroll_x {
-                state.scroll_x = caret_x;
-            } else if caret_x + state.cell_width * 2.0 > state.scroll_x + text_w {
-                state.scroll_x = (caret_x + state.cell_width * 2.0 - text_w).max(0.0);
+            if self.word_wrap {
+                state.scroll_x = 0.0;
+            } else {
+                let gutter_w = self.gutter_width(state.cell_width);
+                let text_w = (size.width - gutter_w - SCROLLBAR_WIDTH - 16.0).max(40.0);
+                let line_idx = pos.line - 1;
+                let (la, _) = self.doc.line_content_range(line_idx);
+                let line_prefix = self.doc.rope().byte_slice(la..cursor_byte).to_string();
+                let visual_col = visual_column_of(&line_prefix, self.tab_width);
+                let caret_x = visual_col as f32 * state.cell_width;
+                if caret_x < state.scroll_x {
+                    state.scroll_x = caret_x;
+                } else if caret_x + state.cell_width * 2.0 > state.scroll_x + text_w {
+                    state.scroll_x = (caret_x + state.cell_width * 2.0 - text_w).max(0.0);
+                }
             }
+        }
+        if self.word_wrap {
+            state.scroll_x = 0.0;
         }
 
         state.scroll_line = state.scroll_line.clamp(0.0, max_scroll);
@@ -386,7 +445,8 @@ where
                     let kind = click.kind();
                     state.last_click = Some(click);
 
-                    let clicked_line = ((state.scroll_line + pos.y / line_h).floor() as usize)
+                    let clicked_line = self
+                        .line_at_local_y(pos.y, bounds, state, line_h)
                         .min(total_lines.saturating_sub(1));
 
                     // Left bookmark margin click toggles bookmark
@@ -460,9 +520,7 @@ where
                         (pos.y - bounds.y).clamp(0.0, bounds.height),
                     );
                     if let Some((start_line, start_col)) = state.column_anchor {
-                        let end_line = ((state.scroll_line + rel.y / line_h).floor().max(0.0)
-                            as usize)
-                            .min(total_lines.saturating_sub(1));
+                        let end_line = self.line_at_local_y(rel.y, bounds, state, line_h);
                         let end_col = self.visual_col_at_point(rel, state, bounds, text_origin_x);
                         shell.publish((self.on_event)(EditorEvent::SelectColumnBlock {
                             start_line,
@@ -490,11 +548,13 @@ where
                         mouse::ScrollDelta::Lines { x, y } => (*x * 4.0, *y * 3.0),
                         mouse::ScrollDelta::Pixels { x, y } => (*x / state.cell_width, *y / line_h),
                     };
-                    if state.modifiers.shift() && dx == 0.0 {
+                    if state.modifiers.shift() && dx == 0.0 && !self.word_wrap {
                         state.scroll_x = (state.scroll_x - dy * state.cell_width * 2.0).max(0.0);
                     } else {
                         state.scroll_line = (state.scroll_line - dy).clamp(0.0, max_scroll);
-                        state.scroll_x = (state.scroll_x - dx * state.cell_width).max(0.0);
+                        if !self.word_wrap {
+                            state.scroll_x = (state.scroll_x - dx * state.cell_width).max(0.0);
+                        }
                     }
                     shell.capture_event();
                     shell.request_redraw();
@@ -828,11 +888,13 @@ where
             Background::Color(p.bg_gutter),
         );
 
+        let font = self.editor_font();
         let text_area = Rectangle::new(
             Point::new(bounds.x + gutter_w + 1.0, bounds.y),
             Size::new((bounds.width - gutter_w - 1.0).max(0.0), bounds.height),
         );
         let text_origin_x = bounds.x + gutter_w + 10.0 - state.scroll_x;
+        let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
 
         // 2. Fetch viewport rows & viewport-cached syntax spans
         let rows = self
@@ -847,76 +909,100 @@ where
             first_line,
             &rows,
         );
+        let row_wraps: Vec<Vec<WrapSegment>> = rows
+            .iter()
+            .map(|(_, line_str, _)| {
+                if self.word_wrap {
+                    wrap_line_segments(line_str, self.tab_width, wrap_cols)
+                } else {
+                    vec![WrapSegment {
+                        start_byte: 0,
+                        end_byte: line_str.len(),
+                        start_col: 0,
+                    }]
+                }
+            })
+            .collect();
 
         renderer.with_layer(bounds, |renderer| {
             // Gutter pass (active line highlight, active bar, bookmark dot, line number)
+            let mut cur_y = bounds.y - y_sub;
             for (rel, (line_idx, _line_str, _truncated)) in rows.iter().enumerate() {
-                let y = bounds.y + rel as f32 * line_h - y_sub;
-                if y + line_h < bounds.y || y > bounds.y + bounds.height {
-                    continue;
-                }
-
-                if *line_idx == active_line_idx {
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(
-                                Point::new(bounds.x, y),
-                                Size::new(bounds.width, line_h),
-                            ),
-                            ..Quad::default()
-                        },
-                        Background::Color(p.bg_active_line),
-                    );
-                    // Crisp 2 px Rust-orange active indicator bar on gutter left edge
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(2.5, line_h)),
-                            ..Quad::default()
-                        },
-                        Background::Color(p.accent_primary),
-                    );
-                }
-
-                // Bookmark indicator in left gutter margin (sleek rounded bookmark ribbon tag)
-                if self.doc.is_bookmarked(*line_idx) {
-                    let tag_w = 7.0;
-                    let tag_h = (line_h * 0.52).clamp(8.0, 11.0);
-                    renderer.fill_quad(
-                        Quad {
-                            bounds: Rectangle::new(
-                                Point::new(bounds.x + 5.5, y + (line_h - tag_h) * 0.5),
-                                Size::new(tag_w, tag_h),
-                            ),
-                            border: Border {
-                                radius: Radius::from(2.0),
-                                ..Border::default()
-                            },
-                            ..Quad::default()
-                        },
-                        Background::Color(p.accent_primary),
-                    );
-                }
-
-                renderer.fill_text(
-                    Text {
-                        content: (line_idx + 1).to_string(),
-                        bounds: Size::new((gutter_w - BOOKMARK_MARGIN_W - 10.0).max(16.0), line_h),
-                        size: Pixels((self.font_size - 1.5).max(10.0)),
-                        line_height: text::LineHeight::Absolute(Pixels(line_h)),
-                        font: Font::MONOSPACE,
-                        align_x: text::Alignment::Right,
-                        align_y: alignment::Vertical::Center,
-                        shaping: text::Shaping::Basic,
-                        wrapping: text::Wrapping::None,
-                    },
-                    Point::new(bounds.x + gutter_w - 10.0, y + line_h * 0.5),
+                let seg_count = row_wraps[rel].len();
+                let block_h = seg_count as f32 * line_h;
+                if cur_y + block_h >= bounds.y && cur_y <= bounds.y + bounds.height {
                     if *line_idx == active_line_idx {
-                        p.text_primary
-                    } else {
-                        p.text_muted
-                    },
-                    Rectangle::new(Point::new(bounds.x, y), Size::new(gutter_w, line_h)),
-                );
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x, cur_y),
+                                    Size::new(bounds.width, block_h),
+                                ),
+                                ..Quad::default()
+                            },
+                            Background::Color(p.bg_active_line),
+                        );
+                        // Crisp 2.5 px Rust-orange active indicator bar on gutter left edge
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x, cur_y),
+                                    Size::new(2.5, block_h),
+                                ),
+                                ..Quad::default()
+                            },
+                            Background::Color(p.accent_primary),
+                        );
+                    }
+
+                    // Bookmark indicator in left gutter margin (sleek rounded bookmark ribbon tag)
+                    if self.doc.is_bookmarked(*line_idx) {
+                        let tag_w = 7.0;
+                        let tag_h = (line_h * 0.52).clamp(8.0, 11.0);
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(bounds.x + 5.5, cur_y + (line_h - tag_h) * 0.5),
+                                    Size::new(tag_w, tag_h),
+                                ),
+                                border: Border {
+                                    radius: Radius::from(2.0),
+                                    ..Border::default()
+                                },
+                                ..Quad::default()
+                            },
+                            Background::Color(p.accent_primary),
+                        );
+                    }
+
+                    renderer.fill_text(
+                        Text {
+                            content: (line_idx + 1).to_string(),
+                            bounds: Size::new(
+                                (gutter_w - BOOKMARK_MARGIN_W - 10.0).max(16.0),
+                                line_h,
+                            ),
+                            size: Pixels((self.font_size - 1.5).max(10.0)),
+                            line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                            font,
+                            align_x: text::Alignment::Right,
+                            align_y: alignment::Vertical::Center,
+                            shaping: text::Shaping::Basic,
+                            wrapping: text::Wrapping::None,
+                        },
+                        Point::new(bounds.x + gutter_w - 10.0, cur_y + line_h * 0.5),
+                        if *line_idx == active_line_idx {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                        Rectangle::new(Point::new(bounds.x, cur_y), Size::new(gutter_w, line_h)),
+                    );
+                }
+                cur_y += block_h;
+                if cur_y > bounds.y + bounds.height {
+                    break;
+                }
             }
 
             // Text area pass
@@ -925,7 +1011,7 @@ where
                 if self.doc.byte_len() == 0 {
                     renderer.fill_text(
                         Text {
-                            content: "Start typing  ·  Ctrl+O Open  ·  Ctrl+F Find  ·  Ctrl+Shift+P Commands  ·  Ctrl+F2 Bookmark".to_owned(),
+                            content: "Start typing  ·  Ctrl+O Open  ·  Ctrl+F Find  ·  Ctrl+Shift+P Commands  ·  Alt+W Wrap".to_owned(),
                             bounds: Size::new(10_000.0, line_h),
                             size: Pixels((self.font_size - 1.0).max(11.0)),
                             line_height: text::LineHeight::Absolute(Pixels(line_h)),
@@ -944,260 +1030,342 @@ where
                     );
                 }
 
+                let mut text_y = bounds.y - y_sub;
                 for (rel, (line_idx, line_str, _truncated)) in rows.iter().enumerate() {
-                    let y = bounds.y + rel as f32 * line_h - y_sub;
-                    if y + line_h < bounds.y || y > bounds.y + bounds.height {
-                        continue;
-                    }
-
+                    let segs = &row_wraps[rel];
                     let (line_start_byte, line_end_byte) = self.doc.line_content_range(*line_idx);
-
-                    // Selection highlights (supports multi-cursor & column mode)
-                    for &(sel_a, sel_b) in &selections {
-                        if sel_a <= line_end_byte && sel_b >= line_start_byte {
-                            let local_a = sel_a.saturating_sub(line_start_byte).min(line_str.len());
-                            let local_b = sel_b.saturating_sub(line_start_byte).min(line_str.len());
-                            let x0 = text_origin_x
-                                + visual_column_of(&line_str[..local_a], self.tab_width) as f32
-                                    * state.cell_width;
-                            let mut x1 = text_origin_x
-                                + visual_column_of(&line_str[..local_b], self.tab_width) as f32
-                                    * state.cell_width;
-                            if sel_b > line_end_byte {
-                                x1 += state.cell_width * 0.6;
-                            }
-                            if x1 > x0 {
-                                renderer.fill_quad(
-                                    Quad {
-                                        bounds: Rectangle::new(
-                                            Point::new(x0, y),
-                                            Size::new(x1 - x0, line_h),
-                                        ),
-                                        ..Quad::default()
-                                    },
-                                    Background::Color(p.bg_selection),
-                                );
-                            }
-                        }
-                    }
-
-                    // Search match highlights
-                    for (m_idx, m) in self.matches.iter().enumerate() {
-                        if m.end <= line_start_byte || m.start >= line_end_byte {
-                            continue;
-                        }
-                        let la = m.start.saturating_sub(line_start_byte).min(line_str.len());
-                        let lb = m.end.saturating_sub(line_start_byte).min(line_str.len());
-                        let x0 = text_origin_x
-                            + visual_column_of(&line_str[..la], self.tab_width) as f32
-                                * state.cell_width;
-                        let x1 = text_origin_x
-                            + visual_column_of(&line_str[..lb], self.tab_width) as f32
-                                * state.cell_width;
-                        if x1 > x0 {
-                            let is_active = self.active_match == Some(m_idx);
-                            renderer.fill_quad(
-                                Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(x0, y + 1.0),
-                                        Size::new(x1 - x0, (line_h - 2.0).max(2.0)),
-                                    ),
-                                    border: Border {
-                                        radius: Radius::from(2.0),
-                                        ..Border::default()
-                                    },
-                                    ..Quad::default()
-                                },
-                                Background::Color(if is_active {
-                                    p.bg_match_active
-                                } else {
-                                    p.bg_match
-                                }),
-                            );
-                        }
-                    }
-
-                    // Live matching brace-pair highlights
-                    if let Some((b1, b2)) = brace_pair {
-                        for b in [b1, b2] {
-                            if b >= line_start_byte && b < line_end_byte {
-                                let local = (b - line_start_byte).min(line_str.len());
-                                let col = visual_column_of(&line_str[..local], self.tab_width);
-                                let bx = text_origin_x + col as f32 * state.cell_width;
-                                renderer.fill_quad(
-                                    Quad {
-                                        bounds: Rectangle::new(
-                                            Point::new(bx, y + 1.5),
-                                            Size::new(state.cell_width.max(4.0), (line_h - 3.0).max(4.0)),
-                                        ),
-                                        border: Border {
-                                            color: Color {
-                                                a: 0.65,
-                                                ..p.accent_primary
-                                            },
-                                            width: 1.0,
-                                            radius: Radius::from(2.0),
-                                        },
-                                        ..Quad::default()
-                                    },
-                                    Background::Color(p.bg_brace_match),
-                                );
-                            }
-                        }
-                    }
-
-                    // Whitespace guides (`·` and `→`)
-                    if self.show_whitespace && !line_str.is_empty() {
-                        let guides = whitespace_guide_line(line_str, self.tab_width);
-                        if !guides.is_empty() {
-                            renderer.fill_text(
-                                Text {
-                                    content: guides,
-                                    bounds: Size::new(100_000.0, line_h),
-                                    size: Pixels(self.font_size),
-                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
-                                    font: Font::MONOSPACE,
-                                    align_x: text::Alignment::Left,
-                                    align_y: alignment::Vertical::Center,
-                                    shaping: text::Shaping::Auto,
-                                    wrapping: text::Wrapping::None,
-                                },
-                                Point::new(text_origin_x, y + line_h * 0.5),
-                                Color {
-                                    a: 0.42,
-                                    ..p.text_muted
-                                },
-                                text_area,
-                            );
-                        }
-                    }
-
-                    // Syntax-highlighted spans (or plain line fallback)
                     let spans: &[HighlightSpan] =
                         syntax_rows.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-                    if spans.is_empty() {
-                        let expanded = expand_tabs(line_str, self.tab_width);
-                        if !expanded.is_empty() {
-                            renderer.fill_text(
-                                Text {
-                                    content: expanded,
-                                    bounds: Size::new(100_000.0, line_h),
-                                    size: Pixels(self.font_size),
-                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
-                                    font: Font::MONOSPACE,
-                                    align_x: text::Alignment::Left,
-                                    align_y: alignment::Vertical::Center,
-                                    shaping: text::Shaping::Auto,
-                                    wrapping: text::Wrapping::None,
-                                },
-                                Point::new(text_origin_x, y + line_h * 0.5),
-                                p.text_primary,
-                                text_area,
-                            );
-                        }
-                    } else {
-                        for span in spans {
-                            let s = span.byte_start.min(line_str.len());
-                            let e = span.byte_end.min(line_str.len());
-                            if e <= s {
-                                continue;
-                            }
-                            let col = visual_column_of(&line_str[..s], self.tab_width);
-                            let chunk = expand_tabs_from(&line_str[s..e], col, self.tab_width);
-                            if chunk.trim().is_empty() {
-                                continue;
-                            }
-                            let sx = text_origin_x + col as f32 * state.cell_width;
-                            let color = Color::from_rgb8(span.rgb[0], span.rgb[1], span.rgb[2]);
-                            renderer.fill_text(
-                                Text {
-                                    content: chunk,
-                                    bounds: Size::new(100_000.0, line_h),
-                                    size: Pixels(self.font_size),
-                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
-                                    font: Font::MONOSPACE,
-                                    align_x: text::Alignment::Left,
-                                    align_y: alignment::Vertical::Center,
-                                    shaping: text::Shaping::Auto,
-                                    wrapping: text::Wrapping::None,
-                                },
-                                Point::new(sx, y + line_h * 0.5),
-                                color,
-                                text_area,
-                            );
-                        }
-                    }
 
-                    // Framed end-of-line pill when Show EOL is enabled
-                    if self.show_eol && *line_idx + 1 < total_lines {
-                        let eol_label = self.doc.line_ending().label();
-                        let end_col = visual_column_of(line_str, self.tab_width);
-                        let ex = text_origin_x + end_col as f32 * state.cell_width + 5.0;
-                        let pill_fs = (self.font_size - 3.5).max(8.5);
-                        let pill_w = eol_label.len() as f32 * (pill_fs * 0.62) + 8.0;
-                        let pill_h = (line_h - 5.0).max(11.0);
-                        let pill_y = y + (line_h - pill_h) * 0.5;
-                        renderer.fill_quad(
-                            Quad {
-                                bounds: Rectangle::new(
-                                    Point::new(ex, pill_y),
-                                    Size::new(pill_w, pill_h),
-                                ),
-                                border: Border {
-                                    color: Color {
-                                        a: 0.45,
-                                        ..p.border_subtle
-                                    },
-                                    width: 1.0,
-                                    radius: Radius::from(3.0),
-                                },
-                                ..Quad::default()
-                            },
-                            Background::Color(p.bg_eol_pill),
-                        );
-                        renderer.fill_text(
-                            Text {
-                                content: eol_label.to_owned(),
-                                bounds: Size::new(pill_w, pill_h),
-                                size: Pixels(pill_fs),
-                                line_height: text::LineHeight::Absolute(Pixels(pill_h)),
-                                font: Font::MONOSPACE,
-                                align_x: text::Alignment::Center,
-                                align_y: alignment::Vertical::Center,
-                                shaping: text::Shaping::Basic,
-                                wrapping: text::Wrapping::None,
-                            },
-                            Point::new(ex + pill_w * 0.5, pill_y + pill_h * 0.5),
-                            p.text_muted,
-                            text_area,
-                        );
-                    }
+                    for (seg_idx, seg) in segs.iter().enumerate() {
+                        let y = text_y;
+                        text_y += line_h;
+                        if y + line_h < bounds.y || y > bounds.y + bounds.height {
+                            continue;
+                        }
+                        let seg_abs_a = line_start_byte + seg.start_byte;
+                        let seg_abs_b = line_start_byte + seg.end_byte;
+                        let seg_str = &line_str[seg.start_byte..seg.end_byte];
+                        let is_last_seg = seg_idx + 1 == segs.len();
 
-                    // Blinking carets (primary + multi-cursors)
-                    if self.focused && state.window_focused {
-                        let elapsed = state.now.duration_since(state.blink_epoch).as_millis();
-                        if (elapsed / CARET_BLINK_MS).is_multiple_of(2) {
-                            for &cur_byte in &all_carets {
-                                if cur_byte >= line_start_byte && cur_byte <= line_end_byte {
-                                    let rel_byte = cur_byte
-                                        .saturating_sub(line_start_byte)
-                                        .min(line_str.len());
-                                    let caret_col =
-                                        visual_column_of(&line_str[..rel_byte], self.tab_width);
-                                    let cx = text_origin_x + caret_col as f32 * state.cell_width;
+                        // Selection highlights (supports multi-cursor, column mode, and wrapping)
+                        for &(sel_a, sel_b) in &selections {
+                            if sel_a <= seg_abs_b && sel_b >= seg_abs_a {
+                                let local_a = sel_a.saturating_sub(seg_abs_a).min(seg_str.len());
+                                let local_b = sel_b.saturating_sub(seg_abs_a).min(seg_str.len());
+                                let x0 = text_origin_x
+                                    + visual_column_from(&seg_str[..local_a], seg.start_col, self.tab_width)
+                                        .saturating_sub(seg.start_col) as f32
+                                        * state.cell_width;
+                                let mut x1 = text_origin_x
+                                    + visual_column_from(&seg_str[..local_b], seg.start_col, self.tab_width)
+                                        .saturating_sub(seg.start_col) as f32
+                                        * state.cell_width;
+                                if is_last_seg && sel_b > line_end_byte {
+                                    x1 += state.cell_width * 0.6;
+                                }
+                                if x1 > x0 {
                                     renderer.fill_quad(
                                         Quad {
                                             bounds: Rectangle::new(
-                                                Point::new(cx, y + 2.0),
-                                                Size::new(2.0, (line_h - 4.0).max(4.0)),
+                                                Point::new(x0, y),
+                                                Size::new(x1 - x0, line_h),
                                             ),
                                             ..Quad::default()
                                         },
-                                        Background::Color(p.accent_primary),
+                                        Background::Color(p.bg_selection),
                                     );
                                 }
                             }
                         }
+
+                        // Persistent Multi-Style Token Marks (Mark All)
+                        for &(ma, mb, style_slot) in self.marked_ranges {
+                            if mb <= seg_abs_a || ma >= seg_abs_b {
+                                continue;
+                            }
+                            let la = ma.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let lb = mb.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let x0 = text_origin_x
+                                + visual_column_from(&seg_str[..la], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            let x1 = text_origin_x
+                                + visual_column_from(&seg_str[..lb], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            if x1 > x0 {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x0, y + 1.0),
+                                            Size::new(x1 - x0, (line_h - 2.0).max(2.0)),
+                                        ),
+                                        border: Border {
+                                            radius: Radius::from(2.0),
+                                            ..Border::default()
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(mark_style_color(style_slot, p.is_dark)),
+                                );
+                            }
+                        }
+
+                        // Search match highlights
+                        for (m_idx, m) in self.matches.iter().enumerate() {
+                            if m.end <= seg_abs_a || m.start >= seg_abs_b {
+                                continue;
+                            }
+                            let la = m.start.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let lb = m.end.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let x0 = text_origin_x
+                                + visual_column_from(&seg_str[..la], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            let x1 = text_origin_x
+                                + visual_column_from(&seg_str[..lb], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            if x1 > x0 {
+                                let is_active = self.active_match == Some(m_idx);
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x0, y + 1.0),
+                                            Size::new(x1 - x0, (line_h - 2.0).max(2.0)),
+                                        ),
+                                        border: Border {
+                                            radius: Radius::from(2.0),
+                                            ..Border::default()
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(if is_active {
+                                        p.bg_match_active
+                                    } else {
+                                        p.bg_match
+                                    }),
+                                );
+                            }
+                        }
+
+                        // Live matching brace-pair highlights
+                        if let Some((b1, b2)) = brace_pair {
+                            for b in [b1, b2] {
+                                if b >= seg_abs_a && b < seg_abs_b {
+                                    let local = (b - seg_abs_a).min(seg_str.len());
+                                    let col = visual_column_from(
+                                        &seg_str[..local],
+                                        seg.start_col,
+                                        self.tab_width,
+                                    )
+                                    .saturating_sub(seg.start_col);
+                                    let bx = text_origin_x + col as f32 * state.cell_width;
+                                    renderer.fill_quad(
+                                        Quad {
+                                            bounds: Rectangle::new(
+                                                Point::new(bx, y + 1.5),
+                                                Size::new(
+                                                    state.cell_width.max(4.0),
+                                                    (line_h - 3.0).max(4.0),
+                                                ),
+                                            ),
+                                            border: Border {
+                                                color: Color {
+                                                    a: 0.65,
+                                                    ..p.accent_primary
+                                                },
+                                                width: 1.0,
+                                                radius: Radius::from(2.0),
+                                            },
+                                            ..Quad::default()
+                                        },
+                                        Background::Color(p.bg_brace_match),
+                                    );
+                                }
+                            }
+                        }
+
+                        // Whitespace guides (`·` and `→`)
+                        if self.show_whitespace && !seg_str.is_empty() {
+                            let guides =
+                                whitespace_guide_line_from(seg_str, seg.start_col, self.tab_width);
+                            if !guides.is_empty() {
+                                renderer.fill_text(
+                                    Text {
+                                        content: guides,
+                                        bounds: Size::new(100_000.0, line_h),
+                                        size: Pixels(self.font_size),
+                                        line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                        font,
+                                        align_x: text::Alignment::Left,
+                                        align_y: alignment::Vertical::Center,
+                                        shaping: text::Shaping::Auto,
+                                        wrapping: text::Wrapping::None,
+                                    },
+                                    Point::new(text_origin_x, y + line_h * 0.5),
+                                    Color {
+                                        a: 0.42,
+                                        ..p.text_muted
+                                    },
+                                    text_area,
+                                );
+                            }
+                        }
+
+                        // Syntax-highlighted spans (or plain segment fallback)
+                        if spans.is_empty() {
+                            let expanded = expand_tabs_from(seg_str, seg.start_col, self.tab_width);
+                            if !expanded.is_empty() {
+                                renderer.fill_text(
+                                    Text {
+                                        content: expanded,
+                                        bounds: Size::new(100_000.0, line_h),
+                                        size: Pixels(self.font_size),
+                                        line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                        font,
+                                        align_x: text::Alignment::Left,
+                                        align_y: alignment::Vertical::Center,
+                                        shaping: text::Shaping::Auto,
+                                        wrapping: text::Wrapping::None,
+                                    },
+                                    Point::new(text_origin_x, y + line_h * 0.5),
+                                    p.text_primary,
+                                    text_area,
+                                );
+                            }
+                        } else {
+                            for span in spans {
+                                let s = span.byte_start.max(seg.start_byte).min(seg.end_byte);
+                                let e = span.byte_end.max(seg.start_byte).min(seg.end_byte);
+                                if e <= s {
+                                    continue;
+                                }
+                                let rel_s = s - seg.start_byte;
+                                let abs_col = visual_column_from(
+                                    &seg_str[..rel_s],
+                                    seg.start_col,
+                                    self.tab_width,
+                                );
+                                let chunk = expand_tabs_from(
+                                    &line_str[s..e],
+                                    abs_col,
+                                    self.tab_width,
+                                );
+                                if chunk.trim().is_empty() {
+                                    continue;
+                                }
+                                let sx = text_origin_x
+                                    + abs_col.saturating_sub(seg.start_col) as f32
+                                        * state.cell_width;
+                                let color =
+                                    Color::from_rgb8(span.rgb[0], span.rgb[1], span.rgb[2]);
+                                renderer.fill_text(
+                                    Text {
+                                        content: chunk,
+                                        bounds: Size::new(100_000.0, line_h),
+                                        size: Pixels(self.font_size),
+                                        line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                        font,
+                                        align_x: text::Alignment::Left,
+                                        align_y: alignment::Vertical::Center,
+                                        shaping: text::Shaping::Auto,
+                                        wrapping: text::Wrapping::None,
+                                    },
+                                    Point::new(sx, y + line_h * 0.5),
+                                    color,
+                                    text_area,
+                                );
+                            }
+                        }
+
+                        // Framed end-of-line pill when Show EOL is enabled
+                        if self.show_eol && is_last_seg && *line_idx + 1 < total_lines {
+                            let eol_label = self.doc.line_ending().label();
+                            let end_col =
+                                visual_column_from(seg_str, seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col);
+                            let ex = text_origin_x + end_col as f32 * state.cell_width + 5.0;
+                            let pill_fs = (self.font_size - 3.5).max(8.5);
+                            let pill_w = eol_label.len() as f32 * (pill_fs * 0.62) + 8.0;
+                            let pill_h = (line_h - 5.0).max(11.0);
+                            let pill_y = y + (line_h - pill_h) * 0.5;
+                            renderer.fill_quad(
+                                Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(ex, pill_y),
+                                        Size::new(pill_w, pill_h),
+                                    ),
+                                    border: Border {
+                                        color: Color {
+                                            a: 0.45,
+                                            ..p.border_subtle
+                                        },
+                                        width: 1.0,
+                                        radius: Radius::from(3.0),
+                                    },
+                                    ..Quad::default()
+                                },
+                                Background::Color(p.bg_eol_pill),
+                            );
+                            renderer.fill_text(
+                                Text {
+                                    content: eol_label.to_owned(),
+                                    bounds: Size::new(pill_w, pill_h),
+                                    size: Pixels(pill_fs),
+                                    line_height: text::LineHeight::Absolute(Pixels(pill_h)),
+                                    font,
+                                    align_x: text::Alignment::Center,
+                                    align_y: alignment::Vertical::Center,
+                                    shaping: text::Shaping::Basic,
+                                    wrapping: text::Wrapping::None,
+                                },
+                                Point::new(ex + pill_w * 0.5, pill_y + pill_h * 0.5),
+                                p.text_muted,
+                                text_area,
+                            );
+                        }
+
+                        // Blinking carets (primary + multi-cursors)
+                        if self.focused && state.window_focused {
+                            let elapsed = state.now.duration_since(state.blink_epoch).as_millis();
+                            if (elapsed / CARET_BLINK_MS).is_multiple_of(2) {
+                                for &cur_byte in &all_carets {
+                                    let on_seg = if is_last_seg {
+                                        cur_byte >= seg_abs_a && cur_byte <= seg_abs_b
+                                    } else {
+                                        cur_byte >= seg_abs_a && cur_byte < seg_abs_b
+                                    };
+                                    if on_seg {
+                                        let rel_byte = cur_byte
+                                            .saturating_sub(seg_abs_a)
+                                            .min(seg_str.len());
+                                        let caret_col = visual_column_from(
+                                            &seg_str[..rel_byte],
+                                            seg.start_col,
+                                            self.tab_width,
+                                        )
+                                        .saturating_sub(seg.start_col);
+                                        let cx = text_origin_x + caret_col as f32 * state.cell_width;
+                                        renderer.fill_quad(
+                                            Quad {
+                                                bounds: Rectangle::new(
+                                                    Point::new(cx, y + 2.0),
+                                                    Size::new(2.0, (line_h - 4.0).max(4.0)),
+                                                ),
+                                                ..Quad::default()
+                                            },
+                                            Background::Color(p.accent_primary),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if text_y > bounds.y + bounds.height {
+                        break;
                     }
                 }
             });
@@ -1271,6 +1439,35 @@ impl<'a, Message> EditorView<'a, Message> {
         (rel_x / state.cell_width).round() as usize
     }
 
+    fn line_at_local_y(
+        &self,
+        local_y: f32,
+        bounds: Rectangle,
+        state: &EditorViewState,
+        line_h: f32,
+    ) -> usize {
+        let total = self.doc.line_count();
+        if !self.word_wrap {
+            return ((state.scroll_line + local_y / line_h).floor().max(0.0) as usize)
+                .min(total.saturating_sub(1));
+        }
+        let first_line = state.scroll_line.floor().max(0.0) as usize;
+        let y_sub = (state.scroll_line - first_line as f32) * line_h;
+        let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
+        let mut cur_y = -y_sub;
+        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 64));
+        for line_idx in first_line..max_scan {
+            let (la, lb) = self.doc.line_content_range(line_idx);
+            let line_str = self.doc.rope().byte_slice(la..lb).to_string();
+            let segs = wrap_line_segments(&line_str, self.tab_width, wrap_cols);
+            cur_y += segs.len() as f32 * line_h;
+            if local_y < cur_y {
+                return line_idx;
+            }
+        }
+        total.saturating_sub(1)
+    }
+
     fn byte_at_point(
         &self,
         local_pos: Point,
@@ -1280,30 +1477,147 @@ impl<'a, Message> EditorView<'a, Message> {
         line_h: f32,
     ) -> usize {
         let total = self.doc.line_count();
-        let line_idx = ((state.scroll_line + local_pos.y / line_h).floor().max(0.0) as usize)
-            .min(total.saturating_sub(1));
-        let (la, lb) = self.doc.line_content_range(line_idx);
-        let line_str = self.doc.rope().byte_slice(la..lb).to_string();
         let rel_x = (bounds.x + local_pos.x - text_origin_x + state.scroll_x).max(0.0);
         let target_visual_col = (rel_x / state.cell_width).round() as usize;
 
-        let mut vis_col = 0usize;
-        let mut rel_byte = 0usize;
-        let tw = self.tab_width;
-        for g in line_str.graphemes(true) {
-            let adv = if g == "\t" { tw - (vis_col % tw) } else { 1 };
-            if vis_col + adv / 2 >= target_visual_col {
-                return la + rel_byte;
+        if !self.word_wrap {
+            let line_idx = ((state.scroll_line + local_pos.y / line_h).floor().max(0.0) as usize)
+                .min(total.saturating_sub(1));
+            let (la, lb) = self.doc.line_content_range(line_idx);
+            let line_str = self.doc.rope().byte_slice(la..lb).to_string();
+
+            let mut vis_col = 0usize;
+            let mut rel_byte = 0usize;
+            let tw = self.tab_width;
+            for g in line_str.graphemes(true) {
+                let adv = if g == "\t" { tw - (vis_col % tw) } else { 1 };
+                if vis_col + adv / 2 >= target_visual_col {
+                    return la + rel_byte;
+                }
+                vis_col += adv;
+                rel_byte += g.len();
             }
-            vis_col += adv;
-            rel_byte += g.len();
+            return lb;
         }
-        lb
+
+        let first_line = state.scroll_line.floor().max(0.0) as usize;
+        let y_sub = (state.scroll_line - first_line as f32) * line_h;
+        let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
+        let mut cur_y = -y_sub;
+        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 64));
+        for line_idx in first_line..max_scan {
+            let (la, lb) = self.doc.line_content_range(line_idx);
+            let line_str = self.doc.rope().byte_slice(la..lb).to_string();
+            let segs = wrap_line_segments(&line_str, self.tab_width, wrap_cols);
+            for seg in segs {
+                if local_pos.y < cur_y + line_h {
+                    let seg_str = &line_str[seg.start_byte..seg.end_byte];
+                    let mut vis_col = 0usize;
+                    let mut rel_byte = seg.start_byte;
+                    let tw = self.tab_width;
+                    for g in seg_str.graphemes(true) {
+                        let abs_col = seg.start_col + vis_col;
+                        let adv = if g == "\t" { tw - (abs_col % tw) } else { 1 };
+                        if vis_col + adv / 2 >= target_visual_col {
+                            return la + rel_byte;
+                        }
+                        vis_col += adv;
+                        rel_byte += g.len();
+                    }
+                    return la + seg.end_byte;
+                }
+                cur_y += line_h;
+            }
+        }
+        self.doc.byte_len()
     }
 }
 
-fn expand_tabs(s: &str, tab_width: usize) -> String {
-    expand_tabs_from(s, 0, tab_width)
+fn wrap_line_segments(line: &str, tab_width: usize, wrap_cols: usize) -> Vec<WrapSegment> {
+    if line.is_empty() {
+        return vec![WrapSegment {
+            start_byte: 0,
+            end_byte: 0,
+            start_col: 0,
+        }];
+    }
+    let tw = tab_width.max(1);
+    let max_cols = wrap_cols.max(8);
+    let mut segs = Vec::new();
+    let mut seg_start_byte = 0usize;
+    let mut seg_start_col = 0usize;
+    let mut cur_byte = 0usize;
+    let mut cur_col = 0usize;
+    let mut last_space_break: Option<(usize, usize)> = None;
+
+    for g in line.graphemes(true) {
+        let adv = if g == "\t" { tw - (cur_col % tw) } else { 1 };
+        let seg_cols = cur_col - seg_start_col;
+        if seg_cols > 0 && seg_cols + adv > max_cols {
+            let (brk_byte, brk_col) = match last_space_break {
+                Some((sb, sc)) if sc > seg_start_col + max_cols / 3 => (sb, sc),
+                _ => (cur_byte, cur_col),
+            };
+            segs.push(WrapSegment {
+                start_byte: seg_start_byte,
+                end_byte: brk_byte,
+                start_col: seg_start_col,
+            });
+            seg_start_byte = brk_byte;
+            seg_start_col = brk_col;
+            last_space_break = None;
+        }
+        cur_byte += g.len();
+        cur_col += adv;
+        if g == " " || g == "\t" {
+            last_space_break = Some((cur_byte, cur_col));
+        }
+    }
+
+    if seg_start_byte < line.len() || segs.is_empty() {
+        segs.push(WrapSegment {
+            start_byte: seg_start_byte,
+            end_byte: line.len(),
+            start_col: seg_start_col,
+        });
+    }
+    segs
+}
+
+fn mark_style_color(slot: u8, is_dark: bool) -> Color {
+    let alpha = if is_dark { 0.34 } else { 0.40 };
+    match slot % 5 {
+        0 => Color {
+            r: 0.98,
+            g: 0.75,
+            b: 0.14,
+            a: alpha,
+        }, // Amber
+        1 => Color {
+            r: 0.22,
+            g: 0.74,
+            b: 0.97,
+            a: alpha,
+        }, // Sky
+        2 => Color {
+            r: 0.20,
+            g: 0.83,
+            b: 0.60,
+            a: alpha,
+        }, // Emerald
+        3 => Color {
+            r: 0.75,
+            g: 0.52,
+            b: 0.99,
+            a: alpha,
+        }, // Violet
+        _ => Color {
+            r: 0.98,
+            g: 0.44,
+            b: 0.52,
+            a: alpha,
+        }, // Rose
+    }
 }
 
 fn expand_tabs_from(s: &str, start_col: usize, tab_width: usize) -> String {
@@ -1328,10 +1642,10 @@ fn expand_tabs_from(s: &str, start_col: usize, tab_width: usize) -> String {
     out
 }
 
-fn whitespace_guide_line(s: &str, tab_width: usize) -> String {
+fn whitespace_guide_line_from(s: &str, start_col: usize, tab_width: usize) -> String {
     let tw = tab_width.max(1);
     let mut out = String::with_capacity(s.len() + 8);
-    let mut col = 0usize;
+    let mut col = start_col;
     for g in s.graphemes(true) {
         if g == " " {
             out.push('·');
@@ -1351,9 +1665,9 @@ fn whitespace_guide_line(s: &str, tab_width: usize) -> String {
     out
 }
 
-fn visual_column_of(prefix: &str, tab_width: usize) -> usize {
+fn visual_column_from(prefix: &str, start_col: usize, tab_width: usize) -> usize {
     let tw = tab_width.max(1);
-    let mut col = 0usize;
+    let mut col = start_col;
     for g in prefix.graphemes(true) {
         if g == "\t" {
             col += tw - (col % tw);
@@ -1362,4 +1676,8 @@ fn visual_column_of(prefix: &str, tab_width: usize) -> usize {
         }
     }
     col
+}
+
+fn visual_column_of(prefix: &str, tab_width: usize) -> usize {
+    visual_column_from(prefix, 0, tab_width)
 }
