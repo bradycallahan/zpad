@@ -1,6 +1,11 @@
 # Zpad Documentation & Research Index
 
-This directory captures architectural research, ecosystem benchmarks/trade-offs, Windows platform traps, and design decisions so multiple agents can build Zpad coherently without re-litigating foundational choices.
+This directory captures Zpad's brand identity, design system, architecture decision records, ecosystem benchmarks/trade-offs, and Windows platform traps so multiple agents can build Zpad coherently without re-litigating foundational choices.
+
+## Core Governance & Design Docs
+
+- **[DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)** — Brand identity, *Zpad Slate* (dark) and *Zpad Paper* (light) color tokens, typography scale, chrome density, and interaction principles.
+- **[DECISIONS.md](DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-004`) capturing stack and design choices.
 
 ## Research Documents
 

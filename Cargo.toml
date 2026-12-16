@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zpad-core",
+    "crates/zpad-session",
+    "crates/zpad-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Brady Callahan <bradycallahan@comcast.net>"]
+repository = "https://github.com/bradycallahan/zpad"
+
+[workspace.dependencies]
+base64 = "0.22"
+chardetng = "1.0"
+crop = "0.4"
+encoding_rs = "0.8"
+iced = { version = "0.14", features = ["image"] }
+memchr = "2.7"
+regex = "1.11"
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+thiserror = "2.0"
+unicode-segmentation = "1.12"

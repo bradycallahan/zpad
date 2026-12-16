@@ -1,0 +1,19 @@
+[package]
+name = "zpad-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless text buffer, cursor, undo/redo, encoding, search, and transform engine for Zpad"
+
+[dependencies]
+base64.workspace = true
+chardetng.workspace = true
+crop.workspace = true
+encoding_rs.workspace = true
+memchr.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-segmentation.workspace = true

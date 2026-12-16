@@ -13,6 +13,8 @@
 ## 2. Repository Layout & Research Reference
 
 - [README.md](README.md) — Project brief, philosophy, and alignment directive.
+- [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — **Brand Identity & Design System** (color tokens, typography, spacing, theme palettes, UX principles). All UI work must consume these tokens.
+- [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture Decision Records (ADRs) explaining stack and structural choices.
 - [docs/INDEX.md](docs/INDEX.md) — Index of all architectural and ecosystem research (`docs/research/01..06`).
 - [assets/README.md](assets/README.md) — Brand palette, icon geometry, and generated `.svg` / `.ico` / `.png` assets.
 
@@ -20,6 +22,8 @@
 
 - **One branch / worktree per agent task**: Prefer `agent/<agent-or-role>/<short-task>` (or dedicated `git worktree`) instead of concurrent uncoordinated edits on `main`.
 - **Respect crate boundaries**: Keep changes scoped to the crate/module you own. Do not refactor unrelated crates unless coordinated.
+- **Document as you iterate**: Whenever you introduce a new UI component, color token, interaction pattern, or architectural choice, update [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) or [docs/DECISIONS.md](docs/DECISIONS.md) alongside your code so other agents stay aligned.
+- **Keep docs & code in sync**: Public structs, modules, and invariants in `zpad-core` / `zpad-session` must carry concise Rustdoc (`///`) comments.
 - **Line endings & formatting**: `.gitattributes` enforces `LF` on `.rs`, `.toml`, `.md`, `.yml`, `.json` (and `CRLF` on `.ps1`/`.bat`/`.cmd`). Always run `cargo fmt --check` before committing once the Cargo workspace exists.
 - **Test locally before pushing**: Never push broken builds or untested code to `main`. Every commit should pass `cargo test` (and `cargo clippy --all-targets`) locally.
 - **Never rewrite shared history**: No `git push --force` on `main`. Use `git pull --rebase` (already enabled in local repo config).

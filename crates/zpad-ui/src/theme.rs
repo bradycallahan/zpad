@@ -1,0 +1,249 @@
+//! Zpad Design System color tokens and theme builders.
+//!
+//! All colors here mirror `docs/DESIGN_SYSTEM.md` (*Zpad Slate* and *Zpad Paper*).
+
+use iced::border::Radius;
+use iced::theme::Palette as IcedPalette;
+use iced::widget::{button, container, text_editor, text_input};
+use iced::{Background, Border, Color, Theme, color};
+use zpad_session::ThemeMode;
+
+/// Spacing and layout constants (4 px base grid) from `docs/DESIGN_SYSTEM.md`.
+pub mod metrics {
+    pub const TAB_BAR_HEIGHT: f32 = 36.0;
+    pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+    pub const EDITOR_FONT_SIZE: f32 = 14.0;
+    pub const UI_FONT_SIZE: f32 = 13.0;
+    pub const CAPTION_FONT_SIZE: f32 = 12.0;
+}
+
+/// Complete semantic color palette for a Zpad theme.
+#[derive(Debug, Clone, Copy)]
+pub struct ZpadPalette {
+    pub bg_canvas: Color,
+    pub bg_chrome: Color,
+    pub bg_elevated: Color,
+    pub bg_hover: Color,
+    pub bg_selection: Color,
+    pub border_subtle: Color,
+    pub border_focus: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub text_muted: Color,
+    pub accent_primary: Color,
+    pub accent_hover: Color,
+    pub status_dirty: Color,
+    pub status_success: Color,
+    pub status_warning: Color,
+    pub status_error: Color,
+}
+
+impl ZpadPalette {
+    /// *Zpad Slate* (Dark theme, default).
+    pub const SLATE_DARK: Self = Self {
+        bg_canvas: color!(0x111520),
+        bg_chrome: color!(0x161B26),
+        bg_elevated: color!(0x1E2636),
+        bg_hover: color!(0x252F44),
+        bg_selection: Color::from_rgba(0.149, 0.310, 0.471, 0.55),
+        border_subtle: color!(0x263044),
+        border_focus: color!(0xF97316),
+        text_primary: color!(0xE6ECF5),
+        text_secondary: color!(0x94A3B8),
+        text_muted: color!(0x55647D),
+        accent_primary: color!(0xF97316),
+        accent_hover: color!(0xFB923C),
+        status_dirty: color!(0xFB923C),
+        status_success: color!(0x22C55E),
+        status_warning: color!(0xEAB308),
+        status_error: color!(0xEF4444),
+    };
+
+    /// *Zpad Paper* (Light theme).
+    pub const PAPER_LIGHT: Self = Self {
+        bg_canvas: color!(0xFAFBFD),
+        bg_chrome: color!(0xEFF2F7),
+        bg_elevated: color!(0xFFFFFF),
+        bg_hover: color!(0xE2E8F0),
+        bg_selection: Color::from_rgba(0.749, 0.859, 0.996, 0.75),
+        border_subtle: color!(0xCBD5E1),
+        border_focus: color!(0xEA580C),
+        text_primary: color!(0x0F172A),
+        text_secondary: color!(0x475569),
+        text_muted: color!(0x94A3B8),
+        accent_primary: color!(0xEA580C),
+        accent_hover: color!(0xF97316),
+        status_dirty: color!(0xEA580C),
+        status_success: color!(0x16A34A),
+        status_warning: color!(0xCA8A04),
+        status_error: color!(0xDC2626),
+    };
+
+    pub const fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::SlateDark => Self::SLATE_DARK,
+            ThemeMode::PaperLight => Self::PAPER_LIGHT,
+        }
+    }
+
+    pub fn iced_theme(self, mode: ThemeMode) -> Theme {
+        let name = match mode {
+            ThemeMode::SlateDark => "Zpad Slate",
+            ThemeMode::PaperLight => "Zpad Paper",
+        };
+        Theme::custom(
+            name,
+            IcedPalette {
+                background: self.bg_canvas,
+                text: self.text_primary,
+                primary: self.accent_primary,
+                success: self.status_success,
+                warning: self.status_warning,
+                danger: self.status_error,
+            },
+        )
+    }
+}
+
+pub fn chrome_bar_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.bg_chrome)),
+        border: Border {
+            color: p.border_subtle,
+            width: 0.0,
+            radius: Radius::default(),
+        },
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn divider_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.border_subtle)),
+        ..Default::default()
+    }
+}
+
+pub fn accent_rule_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.accent_primary)),
+        ..Default::default()
+    }
+}
+
+pub fn tab_button_style(
+    p: ZpadPalette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if active {
+            p.bg_elevated
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => p.bg_hover,
+                _ => p.bg_chrome,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+            border: Border {
+                color: p.border_subtle,
+                width: 0.0,
+                radius: Radius::from(4.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn subtle_button_style(
+    p: ZpadPalette,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if active {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => p.accent_hover,
+                _ => p.accent_primary,
+            }
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => p.bg_hover,
+                _ => p.bg_elevated,
+            }
+        };
+        let fg = if active { Color::WHITE } else { p.text_primary };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: if active {
+                    p.accent_primary
+                } else {
+                    p.border_subtle
+                },
+                width: 1.0,
+                radius: Radius::from(5.0),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn ghost_button_style(p: ZpadPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                Some(Background::Color(p.bg_hover))
+            }
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.text_secondary,
+            border: Border {
+                radius: Radius::from(4.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn input_style(p: ZpadPalette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_, status| {
+        let border_color = match status {
+            text_input::Status::Focused { .. } => p.border_focus,
+            text_input::Status::Hovered => p.text_muted,
+            _ => p.border_subtle,
+        };
+        text_input::Style {
+            background: Background::Color(p.bg_canvas),
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: Radius::from(6.0),
+            },
+            icon: p.text_secondary,
+            placeholder: p.text_muted,
+            value: p.text_primary,
+            selection: p.bg_selection,
+        }
+    }
+}
+
+pub fn editor_style(p: ZpadPalette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, _| text_editor::Style {
+        background: Background::Color(p.bg_canvas),
+        border: Border::default(),
+        placeholder: p.text_muted,
+        value: p.text_primary,
+        selection: p.bg_selection,
+    }
+}

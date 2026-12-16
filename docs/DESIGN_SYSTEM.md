@@ -1,0 +1,103 @@
+# Zpad Design System & Brand Identity
+
+> Living specification for every visual, typographic, color, spacing, and interaction detail across Zpad. All UI work in `zpad-ui` (and future shell/installer assets) must consume these tokens rather than hardcoding ad-hoc colors or spacing.
+
+---
+
+## 1. Brand Identity
+
+### Brand Personality
+- **Crisp, immediate, utilitarian**: Opens instantly, gets out of your way, and surfaces raw text clarity without IDE chrome.
+- **Tactile & honest**: Inspired by classic notepad utility (Notepad++) elevated with modern GPU-crisp typography, high-contrast legibility, and zero visual clutter.
+- **Signature accent**: **Signal Rust (`#F97316`)** — a nod to the 100% Rust native engine and the active block cursor caret in the Zpad mark.
+
+### Brand Mark & Iconography
+- Primary app icon: [../assets/zpad.svg](../assets/zpad.svg) | Windows `.ico`: [../assets/zpad.ico](../assets/zpad.ico) | PNGs: [../assets/icons/](../assets/icons/)
+- **Rules**:
+  - Always preserve the dark obsidian squircle container on app badges/about dialogs so the mark retains contrast on both Windows 11 light and dark taskbars.
+  - Do not stretch, add outer neon drop-shadows, or recolor the Rust-orange dog-ear/caret accent.
+  - UI toolbar/tab icons must be **1.5 px stroke monochrome vector icons** matching the muted-slate text hierarchy (`text.secondary` / `text.primary`).
+
+---
+
+## 2. Color Tokens
+
+Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, default)** and **Zpad Paper (Light)**.
+
+### Dark Theme — *Zpad Slate* (Matches App Icon Palette)
+
+| Token | Hex | Role |
+| :--- | :--- | :--- |
+| `bg.canvas` | `#111520` | Main editor text surface |
+| `bg.chrome` | `#161B26` | Tab bar, top toolbar, status bar, find strip |
+| `bg.elevated` | `#1E2636` | Active tab, popovers, command palette, menus |
+| `bg.hover` | `#252F44` | Hover states on tabs, buttons, list rows |
+| `bg.gutter` | `#131824` | Line-number & bookmark margin |
+| `bg.active_line` | `#1B2233` | Subtle highlight behind the cursor's current line |
+| `bg.selection` | `#264F78` (55% alpha) | Text selection highlight |
+| `bg.match` | `#F97316` (28% alpha) | Non-active search match highlight |
+| `bg.match_active` | `#F97316` (55% alpha) | Current active search match highlight |
+| `border.subtle` | `#263044` | 1 px dividers between chrome, gutter, and canvas |
+| `border.focus` | `#F97316` | Focused input borders (Find/Replace, Command Palette) |
+| `text.primary` | `#E6ECF5` | Primary editor & UI foreground |
+| `text.secondary` | `#94A3B8` | Inactive tab labels, status bar metadata, placeholders |
+| `text.muted` | `#55647D` | Line numbers, whitespace glyphs, disabled controls |
+| `accent.primary` | `#F97316` | Active tab top/bottom rule, caret, primary action |
+| `accent.hover` | `#FB923C` | Hovered primary CTA / active caret glow |
+| `status.dirty` | `#FB923C` | Unsaved indicator dot on tabs |
+| `status.success` | `#22C55E` | Saved / clean / valid JSON-XML confirmation |
+| `status.warning` | `#EAB308` | Lossy encoding warning, large-file plain-text mode |
+| `status.error` | `#EF4444` | Invalid regex, decode failure, save error |
+
+### Light Theme — *Zpad Paper*
+
+| Token | Hex | Role |
+| :--- | :--- | :--- |
+| `bg.canvas` | `#FAFBFD` | Main editor text surface |
+| `bg.chrome` | `#EFF2F7` | Tab bar, toolbar, status bar, find strip |
+| `bg.elevated` | `#FFFFFF` | Active tab, popovers, command palette |
+| `bg.hover` | `#E2E8F0` | Hover states |
+| `bg.gutter` | `#F4F6FA` | Line-number & bookmark margin |
+| `bg.active_line` | `#F1F5FB` | Current line highlight |
+| `bg.selection` | `#BFDBFE` (75% alpha) | Text selection highlight |
+| `bg.match` | `#FDBA74` (45% alpha) | Non-active search match |
+| `bg.match_active` | `#F97316` (45% alpha) | Active search match |
+| `border.subtle` | `#CBD5E1` | 1 px dividers |
+| `border.focus` | `#EA580C` | Focused input borders |
+| `text.primary` | `#0F172A` | Primary editor & UI foreground |
+| `text.secondary` | `#475569` | Inactive tab labels, status bar metadata |
+| `text.muted` | `#94A3B8` | Line numbers, whitespace glyphs |
+| `accent.primary` | `#EA580C` | Slightly deeper Rust-orange for WCAG AA contrast on light surfaces |
+| `accent.hover` | `#F97316` | Hover accent |
+| `status.dirty` | `#EA580C` | Unsaved indicator dot |
+| `status.success` | `#16A34A` | Confirmation |
+| `status.warning` | `#CA8A04` | Warning |
+| `status.error` | `#DC2626` | Error |
+
+---
+
+## 3. Typography & Layout Metrics
+
+### Font Stacks
+- **UI Sans**: System native UI font (`Segoe UI Variable` / `Segoe UI` on Windows, `Inter` / system sans on Linux/macOS).
+- **Editor Monospace**: `Cascadia Mono`, `JetBrains Mono`, `Consolas`, `DejaVu Sans Mono`, monospace fallback.
+- **Line-Number Gutter**: Same monospace family as editor canvas, `tabular-nums`, muted color (`text.muted`), right-aligned with `12 px` right padding and `8 px` left bookmark margin.
+
+### Type & Spacing Scale (4 px Base Grid)
+- `UI Caption / Status Bar`: `12 px` (line-height `16 px`)
+- `UI Body / Tabs / Inputs`: `13 px` (line-height `18 px`)
+- `Editor Default`: `14 px` (line-height `1.45×` = ~`20 px`, user-zoomable `9 px`–`48 px`)
+- **Chrome Heights (Compact Utility Density)**:
+  - Tab Bar: `34 px` height; tab padding `0 12 px`; max tab width `220 px` with middle-elided filename; active tab marked by a crisp `2 px` top bar in `accent.primary`.
+  - Find/Replace Bar (inline top-right or top strip): `36 px` row height, `6 px` border radius on inputs, `4 px` gap between toggle pills (`.*` Regex, `Aa` Case, `\b` Whole Word).
+  - Status Bar: `24 px` height, monospace-aligned numeric segments (`Ln 42, Col 18` | `Sel 0` | `12.4 KB` | `CRLF` | `UTF-8`), clickable segments for quick EOL/encoding conversion.
+  - Scrollbar: `10 px` track, subtle thumb (`border.subtle` / `text.muted`), widening gently on hover (`12 px`); no intrusive minimap by default.
+
+---
+
+## 4. Interaction & UX Principles
+
+1. **Zero modal interruptions on scratchpads**: Closing Zpad or closing an `Untitled N` scratchpad with persisted session enabled never ambushes the user with "Save changes?" unless explicitly closing a disk-backed file or deleting an unsaved scratch tab via explicit discard.
+2. **Keyboard-first parity**: Standard Windows/Notepad++ shortcuts (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+F`, `Ctrl+H`, `Ctrl+G` Go to Line, `Ctrl+D` Duplicate Line, `Ctrl+Shift+P` Command/Transform Palette).
+3. **Predictable status feedback**: Large-file plain-text fallback (>10 MB) and lossy-encoding detection show a compact, dismissible status pill—never a blocking modal dialog.
+4. **Accessible contrast**: All primary UI text and active controls maintain $\ge 4.5:1$ contrast against their surface in both *Zpad Slate* and *Zpad Paper*.

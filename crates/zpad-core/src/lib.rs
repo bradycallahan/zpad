@@ -1,0 +1,132 @@
+//! `zpad-core`: Headless text buffer, encoding, history, search, and transforms for Zpad.
+//!
+//! Zero GUI dependencies. Every operation is unit-testable headlessly.
+
+pub mod document;
+pub mod encoding;
+pub mod history;
+pub mod search;
+pub mod transforms;
+
+pub use document::{CursorPosition, Document, DocumentError};
+pub use encoding::{LineEnding, TextEncoding};
+pub use search::{SearchError, SearchMatch, SearchOptions};
+pub use transforms::{SortMode, TransformError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::{decode_bytes, encode_text};
+    use crate::transforms::*;
+
+    #[test]
+    fn encoding_roundtrip_utf16le_and_win1252() {
+        let src = "Hello — café\nLine 2\n";
+        let utf16 = encode_text(src, TextEncoding::Utf16Le, LineEnding::Crlf);
+        assert!(utf16.starts_with(&[0xFF, 0xFE]));
+        let decoded = decode_bytes(&utf16);
+        assert_eq!(decoded.encoding, TextEncoding::Utf16Le);
+        assert_eq!(decoded.line_ending, LineEnding::Crlf);
+        assert_eq!(decoded.text, src);
+        assert!(!decoded.had_lossy_bytes);
+
+        // Windows-1252 smart quote + euro sign (invalid UTF-8 triggers chardetng/Win1252)
+        let win1252_bytes = b"Price: \x8050 \x93hello\x94\r\n";
+        let dec_1252 = decode_bytes(win1252_bytes);
+        assert_eq!(dec_1252.encoding, TextEncoding::Windows1252);
+        assert_eq!(dec_1252.line_ending, LineEnding::Crlf);
+        assert_eq!(dec_1252.text, "Price: €50 “hello”\n");
+    }
+
+    #[test]
+    fn undo_redo_coalesces_typing_and_reverses_cleanly() {
+        let mut doc = Document::new_untitled("1", "Untitled 1");
+        assert!(!doc.is_dirty());
+        for ch in ["H", "e", "l", "l", "o"] {
+            doc.insert_text(ch);
+        }
+        assert_eq!(doc.text(), "Hello");
+        assert!(doc.is_dirty());
+
+        // Coalesced into a single undo step
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "");
+        assert!(!doc.is_dirty());
+
+        assert!(doc.redo());
+        assert_eq!(doc.text(), "Hello");
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn grapheme_backspace_handles_emoji() {
+        let mut doc = Document::new_untitled("1", "Untitled 1");
+        doc.insert_text("hi 👋🏽!");
+        doc.backspace(); // removes '!'
+        doc.backspace(); // removes entire multi-codepoint emoji cluster
+        assert_eq!(doc.text(), "hi ");
+    }
+
+    #[test]
+    fn search_and_atomic_replace_all() {
+        let mut doc = Document::from_text(
+            "1",
+            "log.txt",
+            None,
+            "INFO start\nWARN low disk\nwarn retry\n",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        let opts = SearchOptions {
+            case_sensitive: false,
+            regex: false,
+            whole_word: true,
+        };
+        let hits = doc.find_all("warn", &opts).unwrap();
+        assert_eq!(hits.len(), 2);
+
+        let replaced = doc.replace_all("warn", "ERROR", &opts).unwrap();
+        assert_eq!(replaced, 2);
+        assert_eq!(doc.text(), "INFO start\nERROR low disk\nERROR retry\n");
+
+        // Single undo restores both replacements atomically
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "INFO start\nWARN low disk\nwarn retry\n");
+    }
+
+    #[test]
+    fn transforms_cover_lines_base64_url_json() {
+        assert_eq!(sort_lines("10\n2\n1\n", SortMode::NumericAsc), "1\n2\n10\n");
+        assert_eq!(deduplicate_lines("b\na\nb\nc\na\n"), "b\na\nc\n");
+        assert_eq!(remove_empty_lines("a\n\n  \nb\n", true), "a\nb\n");
+        assert_eq!(trim_lines("  hi \n\tworld\t\n", true, true), "hi\nworld\n");
+
+        let b64 = base64_encode("zpad rocks!");
+        assert_eq!(base64_decode(&b64).unwrap(), "zpad rocks!");
+
+        let enc = url_encode("hello world/100%");
+        assert_eq!(enc, "hello%20world%2F100%25");
+        assert_eq!(url_decode(&enc).unwrap(), "hello world/100%");
+
+        let pretty = json_pretty(r#"{"z":1,"a":[true,false]}"#).unwrap();
+        assert!(pretty.contains('\n'));
+        assert_eq!(json_minify(&pretty).unwrap(), r#"{"a":[true,false],"z":1}"#);
+    }
+
+    #[test]
+    fn viewport_bounds_ultra_long_lines() {
+        let long_line = "x".repeat(50_000);
+        let doc = Document::from_text(
+            "1",
+            "min.json",
+            None,
+            &long_line,
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        let rows = doc.viewport_lines(0, 10, 512);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.len(), 512);
+        assert!(rows[0].2);
+    }
+}
