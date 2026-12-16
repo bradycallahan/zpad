@@ -43,6 +43,54 @@ pub struct SessionTabEntry {
     pub scratch_file: Option<String>,
 }
 
+/// Maximum number of recent file paths retained in `config.json`.
+pub const MAX_RECENT_FILES: usize = 15;
+
+/// User preferences and MRU recent-file history persisted to `config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub font_size: f32,
+    pub tab_width: usize,
+    pub auto_indent: bool,
+    pub show_whitespace: bool,
+    pub show_eol: bool,
+    pub default_line_ending: LineEnding,
+    pub recent_files: Vec<PathBuf>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            font_size: 14.0,
+            tab_width: 4,
+            auto_indent: true,
+            show_whitespace: false,
+            show_eol: false,
+            #[cfg(windows)]
+            default_line_ending: LineEnding::Crlf,
+            #[cfg(not(windows))]
+            default_line_ending: LineEnding::Lf,
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Record `path` at the front of `recent_files` in MRU order, deduplicating & capping length.
+    pub fn record_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        if self.recent_files.len() > MAX_RECENT_FILES {
+            self.recent_files.truncate(MAX_RECENT_FILES);
+        }
+    }
+
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
+    }
+}
+
 /// Top-level workspace manifest persisted atomically to `session.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SessionManifest {
@@ -109,6 +157,31 @@ impl SessionStore {
     /// Directory searched for user-defined JSON theme files (`themes/*.json`).
     pub fn themes_dir(&self) -> PathBuf {
         self.root.parent().unwrap_or(&self.root).join("themes")
+    }
+
+    /// Path to persistent user configuration (`config.json`).
+    pub fn config_path(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("config.json")
+    }
+
+    /// Load `config.json`, falling back cleanly to defaults if absent or malformed.
+    pub fn load_config(&self) -> AppConfig {
+        let path = self.config_path();
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<AppConfig>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Atomically persist `AppConfig` to `config.json`.
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<(), SessionError> {
+        let path = self.config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(cfg)?;
+        write_atomic(&path, &json)?;
+        Ok(())
     }
 
     /// Persist a single tab's scratch text atomically under `tabs/<id>.txt`.
@@ -306,5 +379,31 @@ mod tests {
             .save_workspace(&[doc], 0, 2, ThemeMode::SlateDark)
             .unwrap();
         assert!(!dir.path().join("tabs").join(&orphan).exists());
+    }
+
+    #[test]
+    fn config_and_recent_files_persist_atomically() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("session")).unwrap();
+        let mut cfg = store.load_config();
+        assert_eq!(cfg.tab_width, 4);
+        assert!(cfg.auto_indent);
+
+        for i in 0..20 {
+            cfg.record_recent_file(&PathBuf::from(format!("D:\\work\\file-{i}.txt")));
+        }
+        cfg.record_recent_file(&PathBuf::from("D:\\work\\file-3.txt"));
+        cfg.font_size = 16.0;
+        cfg.tab_width = 2;
+        store.save_config(&cfg).unwrap();
+
+        let reloaded = store.load_config();
+        assert_eq!(reloaded.font_size, 16.0);
+        assert_eq!(reloaded.tab_width, 2);
+        assert_eq!(reloaded.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(
+            reloaded.recent_files[0],
+            PathBuf::from("D:\\work\\file-3.txt")
+        );
     }
 }

@@ -26,7 +26,6 @@ use zpad_highlight::{HighlightCache, HighlightSpan, SyntaxLanguage};
 const CARET_BLINK_MS: u128 = 530;
 const SCROLLBAR_WIDTH: f32 = 10.0;
 const MAX_RENDER_LINE_BYTES: usize = 8_192;
-const TAB_WIDTH: usize = 4;
 const BOOKMARK_MARGIN_W: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +101,8 @@ struct EditorViewState {
     last_click: Option<Click>,
     is_dragging: bool,
     column_anchor: Option<(usize, usize)>,
+    kbd_column_anchor: Option<(usize, usize)>,
+    kbd_column_head: Option<(usize, usize)>,
     is_dragging_scrollbar: bool,
     modifiers: keyboard::Modifiers,
     cell_width: f32,
@@ -123,6 +124,8 @@ impl Default for EditorViewState {
             last_click: None,
             is_dragging: false,
             column_anchor: None,
+            kbd_column_anchor: None,
+            kbd_column_head: None,
             is_dragging_scrollbar: false,
             modifiers: keyboard::Modifiers::empty(),
             cell_width: 8.4,
@@ -142,6 +145,7 @@ pub struct EditorView<'a, Message> {
     palette: ZpadPalette,
     syntax_theme: &'a str,
     font_size: f32,
+    tab_width: usize,
     focused: bool,
     show_whitespace: bool,
     show_eol: bool,
@@ -159,6 +163,7 @@ impl<'a, Message> EditorView<'a, Message> {
         palette: ZpadPalette,
         syntax_theme: &'a str,
         font_size: f32,
+        tab_width: usize,
         focused: bool,
         show_whitespace: bool,
         show_eol: bool,
@@ -173,6 +178,7 @@ impl<'a, Message> EditorView<'a, Message> {
             palette,
             syntax_theme,
             font_size,
+            tab_width: tab_width.clamp(1, 16),
             focused,
             show_whitespace,
             show_eol,
@@ -263,7 +269,7 @@ where
             let line_idx = pos.line - 1;
             let (la, _) = self.doc.line_content_range(line_idx);
             let line_prefix = self.doc.rope().byte_slice(la..cursor_byte).to_string();
-            let visual_col = visual_column_of(&line_prefix);
+            let visual_col = visual_column_of(&line_prefix, self.tab_width);
             let caret_x = visual_col as f32 * state.cell_width;
             if caret_x < state.scroll_x {
                 state.scroll_x = caret_x;
@@ -316,7 +322,7 @@ where
                     let cur_byte = self.doc.cursor_byte().clamp(la, lb);
                     let prefix = self.doc.rope().byte_slice(la..cur_byte).to_string();
                     let caret_x = text_origin_x - state.scroll_x
-                        + visual_column_of(&prefix) as f32 * state.cell_width;
+                        + visual_column_of(&prefix, self.tab_width) as f32 * state.cell_width;
                     let caret_y = bounds.y + (line_idx as f32 - state.scroll_line) * line_h;
                     shell.request_input_method(&InputMethod::Enabled {
                         cursor: Rectangle::new(
@@ -484,8 +490,12 @@ where
                         mouse::ScrollDelta::Lines { x, y } => (*x * 4.0, *y * 3.0),
                         mouse::ScrollDelta::Pixels { x, y } => (*x / state.cell_width, *y / line_h),
                     };
-                    state.scroll_line = (state.scroll_line - dy).clamp(0.0, max_scroll);
-                    state.scroll_x = (state.scroll_x - dx * state.cell_width).max(0.0);
+                    if state.modifiers.shift() && dx == 0.0 {
+                        state.scroll_x = (state.scroll_x - dy * state.cell_width * 2.0).max(0.0);
+                    } else {
+                        state.scroll_line = (state.scroll_line - dy).clamp(0.0, max_scroll);
+                        state.scroll_x = (state.scroll_x - dx * state.cell_width).max(0.0);
+                    }
                     shell.capture_event();
                     shell.request_redraw();
                 }
@@ -625,6 +635,38 @@ where
                         }
                         _ => {}
                     }
+                }
+
+                if alt && shift && !ctrl {
+                    let delta = match key.as_ref() {
+                        Key::Named(key::Named::ArrowLeft) => Some((0isize, -1isize)),
+                        Key::Named(key::Named::ArrowRight) => Some((0, 1)),
+                        Key::Named(key::Named::ArrowUp) => Some((-1, 0)),
+                        Key::Named(key::Named::ArrowDown) => Some((1, 0)),
+                        _ => None,
+                    };
+                    if let Some((dl, dc)) = delta {
+                        let pos = self.doc.cursor_position();
+                        let cur_pt = (pos.line - 1, pos.column - 1);
+                        let anchor = *state.kbd_column_anchor.get_or_insert(cur_pt);
+                        let prev_head = state.kbd_column_head.unwrap_or(cur_pt);
+                        let next_line = (prev_head.0 as isize + dl)
+                            .clamp(0, total_lines.saturating_sub(1) as isize)
+                            as usize;
+                        let next_col = (prev_head.1 as isize + dc).max(0) as usize;
+                        state.kbd_column_head = Some((next_line, next_col));
+                        shell.publish((self.on_event)(EditorEvent::SelectColumnBlock {
+                            start_line: anchor.0,
+                            start_col: anchor.1,
+                            end_line: next_line,
+                            end_col: next_col,
+                        }));
+                        shell.capture_event();
+                        return;
+                    }
+                } else {
+                    state.kbd_column_anchor = None;
+                    state.kbd_column_head = None;
                 }
 
                 if matches!(key.as_ref(), Key::Named(key::Named::Escape))
@@ -916,9 +958,11 @@ where
                             let local_a = sel_a.saturating_sub(line_start_byte).min(line_str.len());
                             let local_b = sel_b.saturating_sub(line_start_byte).min(line_str.len());
                             let x0 = text_origin_x
-                                + visual_column_of(&line_str[..local_a]) as f32 * state.cell_width;
+                                + visual_column_of(&line_str[..local_a], self.tab_width) as f32
+                                    * state.cell_width;
                             let mut x1 = text_origin_x
-                                + visual_column_of(&line_str[..local_b]) as f32 * state.cell_width;
+                                + visual_column_of(&line_str[..local_b], self.tab_width) as f32
+                                    * state.cell_width;
                             if sel_b > line_end_byte {
                                 x1 += state.cell_width * 0.6;
                             }
@@ -945,9 +989,11 @@ where
                         let la = m.start.saturating_sub(line_start_byte).min(line_str.len());
                         let lb = m.end.saturating_sub(line_start_byte).min(line_str.len());
                         let x0 = text_origin_x
-                            + visual_column_of(&line_str[..la]) as f32 * state.cell_width;
+                            + visual_column_of(&line_str[..la], self.tab_width) as f32
+                                * state.cell_width;
                         let x1 = text_origin_x
-                            + visual_column_of(&line_str[..lb]) as f32 * state.cell_width;
+                            + visual_column_of(&line_str[..lb], self.tab_width) as f32
+                                * state.cell_width;
                         if x1 > x0 {
                             let is_active = self.active_match == Some(m_idx);
                             renderer.fill_quad(
@@ -976,7 +1022,7 @@ where
                         for b in [b1, b2] {
                             if b >= line_start_byte && b < line_end_byte {
                                 let local = (b - line_start_byte).min(line_str.len());
-                                let col = visual_column_of(&line_str[..local]);
+                                let col = visual_column_of(&line_str[..local], self.tab_width);
                                 let bx = text_origin_x + col as f32 * state.cell_width;
                                 renderer.fill_quad(
                                     Quad {
@@ -1002,7 +1048,7 @@ where
 
                     // Whitespace guides (`·` and `→`)
                     if self.show_whitespace && !line_str.is_empty() {
-                        let guides = whitespace_guide_line(line_str);
+                        let guides = whitespace_guide_line(line_str, self.tab_width);
                         if !guides.is_empty() {
                             renderer.fill_text(
                                 Text {
@@ -1030,7 +1076,7 @@ where
                     let spans: &[HighlightSpan] =
                         syntax_rows.get(rel).map(Vec::as_slice).unwrap_or(&[]);
                     if spans.is_empty() {
-                        let expanded = expand_tabs(line_str);
+                        let expanded = expand_tabs(line_str, self.tab_width);
                         if !expanded.is_empty() {
                             renderer.fill_text(
                                 Text {
@@ -1056,8 +1102,8 @@ where
                             if e <= s {
                                 continue;
                             }
-                            let col = visual_column_of(&line_str[..s]);
-                            let chunk = expand_tabs_from(&line_str[s..e], col);
+                            let col = visual_column_of(&line_str[..s], self.tab_width);
+                            let chunk = expand_tabs_from(&line_str[s..e], col, self.tab_width);
                             if chunk.trim().is_empty() {
                                 continue;
                             }
@@ -1085,7 +1131,7 @@ where
                     // Framed end-of-line pill when Show EOL is enabled
                     if self.show_eol && *line_idx + 1 < total_lines {
                         let eol_label = self.doc.line_ending().label();
-                        let end_col = visual_column_of(line_str);
+                        let end_col = visual_column_of(line_str, self.tab_width);
                         let ex = text_origin_x + end_col as f32 * state.cell_width + 5.0;
                         let pill_fs = (self.font_size - 3.5).max(8.5);
                         let pill_w = eol_label.len() as f32 * (pill_fs * 0.62) + 8.0;
@@ -1136,7 +1182,8 @@ where
                                     let rel_byte = cur_byte
                                         .saturating_sub(line_start_byte)
                                         .min(line_str.len());
-                                    let caret_col = visual_column_of(&line_str[..rel_byte]);
+                                    let caret_col =
+                                        visual_column_of(&line_str[..rel_byte], self.tab_width);
                                     let cx = text_origin_x + caret_col as f32 * state.cell_width;
                                     renderer.fill_quad(
                                         Quad {
@@ -1242,12 +1289,9 @@ impl<'a, Message> EditorView<'a, Message> {
 
         let mut vis_col = 0usize;
         let mut rel_byte = 0usize;
+        let tw = self.tab_width;
         for g in line_str.graphemes(true) {
-            let adv = if g == "\t" {
-                TAB_WIDTH - (vis_col % TAB_WIDTH)
-            } else {
-                1
-            };
+            let adv = if g == "\t" { tw - (vis_col % tw) } else { 1 };
             if vis_col + adv / 2 >= target_visual_col {
                 return la + rel_byte;
             }
@@ -1258,19 +1302,20 @@ impl<'a, Message> EditorView<'a, Message> {
     }
 }
 
-fn expand_tabs(s: &str) -> String {
-    expand_tabs_from(s, 0)
+fn expand_tabs(s: &str, tab_width: usize) -> String {
+    expand_tabs_from(s, 0, tab_width)
 }
 
-fn expand_tabs_from(s: &str, start_col: usize) -> String {
+fn expand_tabs_from(s: &str, start_col: usize, tab_width: usize) -> String {
     if !s.contains('\t') {
         return s.to_owned();
     }
+    let tw = tab_width.max(1);
     let mut out = String::with_capacity(s.len() + 16);
     let mut col = start_col;
     for g in s.graphemes(true) {
         if g == "\t" {
-            let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+            let spaces = tw - (col % tw);
             for _ in 0..spaces {
                 out.push(' ');
             }
@@ -1283,7 +1328,8 @@ fn expand_tabs_from(s: &str, start_col: usize) -> String {
     out
 }
 
-fn whitespace_guide_line(s: &str) -> String {
+fn whitespace_guide_line(s: &str, tab_width: usize) -> String {
+    let tw = tab_width.max(1);
     let mut out = String::with_capacity(s.len() + 8);
     let mut col = 0usize;
     for g in s.graphemes(true) {
@@ -1291,7 +1337,7 @@ fn whitespace_guide_line(s: &str) -> String {
             out.push('·');
             col += 1;
         } else if g == "\t" {
-            let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+            let spaces = tw - (col % tw);
             out.push('→');
             for _ in 1..spaces {
                 out.push(' ');
@@ -1305,11 +1351,12 @@ fn whitespace_guide_line(s: &str) -> String {
     out
 }
 
-fn visual_column_of(prefix: &str) -> usize {
+fn visual_column_of(prefix: &str, tab_width: usize) -> usize {
+    let tw = tab_width.max(1);
     let mut col = 0usize;
     for g in prefix.graphemes(true) {
         if g == "\t" {
-            col += TAB_WIDTH - (col % TAB_WIDTH);
+            col += tw - (col % tw);
         } else {
             col += 1;
         }

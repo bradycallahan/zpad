@@ -22,7 +22,7 @@
 - [x] **Open Containing Folder in Explorer** (`File -> Open Containing Folder`)
 - [x] **Zero-Friction Scratchpad Persistence** (untitled & dirty tabs restore automatically across restarts via `zpad-session`)
 - [x] **Portable Mode** (`zpad.portable` / `portable.txt` next to `zpad.exe`)
-- [ ] **Recent Files History** (`File -> Recent Files` persisted in session/config)
+- [x] **Recent Files History** (`File -> Recent Files`, persisted in `config.json`)
 - [ ] **Rename / Move File on Disk** & **Move to Recycle Bin**
 - [ ] **External File Change Watcher** (non-modal prompt when an open disk file changes externally)
 - [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
@@ -39,7 +39,7 @@
 - [x] **Always on Top** (`View -> Always on Top`)
 - [x] **Full Screen (`F11`)** & **Distraction-Free / Post-It Mode (`F12`)**
 - [x] **Split View (`F8`)** — dual side-by-side independent editor panes with per-pane scroll and focus indicator
-- [ ] **Tab Context Menu** (right-click tab for Close Others, Copy Path, Open Folder, Move)
+- [x] **Tab Context Menu** (right-click tab for Close, Close Others, Close Right/Left, Split View, Copy Path, Open Folder; middle-click close & dirty-file save prompt)
 - [ ] **Tab Drag Reordering & Pinning**
 
 ---
@@ -57,7 +57,7 @@
 - [x] **Toggle Line Comment (`Ctrl+Q`)**
 - [x] **Copy Current File Path / File Name / Directory to Clipboard**
 - [x] **Multi-Cursor Editing** (`Ctrl+Click`, `Ctrl+Alt+Up/Down`, `Ctrl+Shift+D` Add Next Occurrence, `Escape` collapse, atomic undo/redo)
-- [~] **Column / Block Selection Mode** (`Alt+Drag` rectangular block selection shipped; `Alt+Shift+Arrows`, virtual space, Column Editor `Alt+C` pending)
+- [~] **Column / Block Selection Mode** (`Alt+Drag` & `Alt+Shift+Arrows` rectangular block selection shipped; virtual space & Column Editor `Alt+C` pending)
 - [x] **Insert Date / Time** (`F5` / `Edit -> Insert Date / Time`)
 
 ---
@@ -119,7 +119,7 @@
 ## 8. Automation, Settings & Windows Shell Integration
 
 - [ ] **Macro Record / Playback / Run Multiple Times**
-- [ ] **Preferences Dialog & Persistent `config.toml`** (font family, tab width, auto-indent, backup interval)
+- [~] **Preferences Dialog & Persistent `config.json`** (font size, tab width `2/4/8`, auto-indent, markers, default EOL, theme, recent files via `Ctrl+,` shipped; font family picker pending)
 - [ ] **Shortcut Mapper** (view/customize bindings)
 - [ ] **Windows 11 Context Menu (`Edit with Zpad`)** (`IExplorerCommand` COM DLL + MSIX Sparse Package)
 - [ ] **Multi-GB Paged / Sparse-Index Storage Mode** (chunked `File::seek_read` + background `memchr` line index)
