@@ -38,6 +38,7 @@ pub struct Document {
     had_lossy_bytes: bool,
     cursor_byte: usize,
     selection_anchor: Option<usize>,
+    preferred_col: Option<usize>,
     history: History,
 }
 
@@ -54,6 +55,7 @@ impl Document {
             had_lossy_bytes: false,
             cursor_byte: 0,
             selection_anchor: None,
+            preferred_col: None,
             history: History::new(),
         }
     }
@@ -77,6 +79,7 @@ impl Document {
             had_lossy_bytes: false,
             cursor_byte: 0,
             selection_anchor: None,
+            preferred_col: None,
             history: History::new(),
         }
     }
@@ -189,7 +192,59 @@ impl Document {
 
     /// Total logical line count (always at least 1, even for an empty buffer).
     pub fn line_count(&self) -> usize {
-        self.rope.line_len().max(1)
+        let len = self.rope.byte_len();
+        if len == 0 {
+            return 1;
+        }
+        let n = self.rope.line_len();
+        if self.ends_with_newline() {
+            n + 1
+        } else {
+            n.max(1)
+        }
+    }
+
+    fn ends_with_newline(&self) -> bool {
+        let len = self.rope.byte_len();
+        len > 0 && self.rope.is_char_boundary(len - 1) && self.rope.byte_slice(len - 1..len) == "\n"
+    }
+
+    /// Start byte offset of 0-based `line_idx`.
+    pub fn line_start_byte(&self, line_idx: usize) -> usize {
+        let count = self.line_count();
+        if line_idx >= count || line_idx >= self.rope.line_len() {
+            return self.rope.byte_len();
+        }
+        self.rope.byte_of_line(line_idx)
+    }
+
+    /// Byte range `[start, end)` (excluding trailing `\n`) of 0-based `line_idx`.
+    pub fn line_content_range(&self, line_idx: usize) -> (usize, usize) {
+        let total = self.line_count();
+        let idx = line_idx.min(total.saturating_sub(1));
+        let start = self.line_start_byte(idx);
+        let next_start = if idx + 1 < total {
+            self.line_start_byte(idx + 1)
+        } else {
+            self.rope.byte_len()
+        };
+        let mut end = next_start;
+        if end > start
+            && self.rope.is_char_boundary(end - 1)
+            && self.rope.byte_slice(end - 1..end) == "\n"
+        {
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// 0-based line index containing `byte_offset`.
+    pub fn line_of_byte(&self, byte_offset: usize) -> usize {
+        let clamped = self.clamp_to_char_boundary(byte_offset);
+        if clamped == self.rope.byte_len() && self.ends_with_newline() {
+            return self.line_count() - 1;
+        }
+        self.rope.line_of_byte(clamped)
     }
 
     /// Extract a single line without trailing `\n` (0-based `line_idx`).
@@ -197,7 +252,8 @@ impl Document {
         if line_idx >= self.line_count() {
             return None;
         }
-        Some(self.rope.line(line_idx).to_string())
+        let (a, b) = self.line_content_range(line_idx);
+        Some(self.rope.byte_slice(a..b).to_string())
     }
 
     /// Extract a bounded viewport window of lines `[start_line .. start_line + max_lines]`,
@@ -212,13 +268,14 @@ impl Document {
         let end = start_line.saturating_add(max_lines).min(total);
         let mut out = Vec::with_capacity(end.saturating_sub(start_line));
         for idx in start_line..end {
-            let line = self.rope.line(idx);
-            let blen = line.byte_len();
+            let (a, b) = self.line_content_range(idx);
+            let blen = b - a;
             if blen <= max_line_bytes {
-                out.push((idx, line.to_string(), false));
+                out.push((idx, self.rope.byte_slice(a..b).to_string(), false));
             } else {
+                let slice = self.rope.byte_slice(a..a + max_line_bytes.min(blen));
                 let mut prefix = String::new();
-                for ch in line.chars() {
+                for ch in slice.chars() {
                     if prefix.len() + ch.len_utf8() > max_line_bytes {
                         break;
                     }
@@ -243,8 +300,9 @@ impl Document {
         let cursor_before = self.cursor_byte;
         let cursor_after = new_text_lf.len().min(self.cursor_byte);
         self.rope.replace(0..self.rope.byte_len(), new_text_lf);
-        self.cursor_byte = cursor_after;
+        self.cursor_byte = self.clamp_to_char_boundary(cursor_after);
         self.selection_anchor = None;
+        self.preferred_col = None;
         self.history.push(Transaction {
             edits: vec![TextEdit {
                 offset: 0,
@@ -252,7 +310,7 @@ impl Document {
                 inserted: new_text_lf.to_owned(),
             }],
             cursor_before,
-            cursor_after,
+            cursor_after: self.cursor_byte,
             coalesce_kind: CoalesceKind::None,
         });
     }
@@ -271,6 +329,17 @@ impl Document {
             self.selection_anchor = None;
         }
         self.cursor_byte = clamped;
+        self.preferred_col = None;
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        self.selection_anchor = if anchor == head {
+            None
+        } else {
+            Some(self.clamp_to_char_boundary(anchor))
+        };
+        self.cursor_byte = self.clamp_to_char_boundary(head);
+        self.preferred_col = None;
     }
 
     pub fn selection_range(&self) -> Option<(usize, usize)> {
@@ -283,15 +352,26 @@ impl Document {
         })
     }
 
+    pub fn selection_char_len(&self) -> usize {
+        self.selected_text()
+            .map_or(0, |s| s.graphemes(true).count())
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let (a, b) = self.selection_range()?;
         Some(self.rope.byte_slice(a..b).to_string())
     }
 
+    pub fn select_all(&mut self) {
+        self.selection_anchor = Some(0);
+        self.cursor_byte = self.rope.byte_len();
+        self.preferred_col = None;
+    }
+
     /// 1-based cursor line and grapheme column.
     pub fn cursor_position(&self) -> CursorPosition {
-        let line_idx = self.rope.line_of_byte(self.cursor_byte);
-        let line_start = self.rope.byte_of_line(line_idx);
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let line_start = self.line_start_byte(line_idx);
         let prefix = self
             .rope
             .byte_slice(line_start..self.cursor_byte)
@@ -303,6 +383,249 @@ impl Document {
             byte_offset: self.cursor_byte,
         }
     }
+
+    /// Convert `(line_idx, grapheme_col)` (0-based) to a valid UTF-8 byte offset.
+    pub fn byte_at_line_col(&self, line_idx: usize, grapheme_col: usize) -> usize {
+        let (a, b) = self.line_content_range(line_idx);
+        let text = self.rope.byte_slice(a..b).to_string();
+        let mut rel = 0usize;
+        for (idx, g) in text.graphemes(true).enumerate() {
+            if idx == grapheme_col {
+                return a + rel;
+            }
+            rel += g.len();
+        }
+        b
+    }
+
+    /// Jump to 1-based line number (Notepad++ `Ctrl+G`).
+    pub fn goto_line(&mut self, line_1based: usize) {
+        let idx = line_1based
+            .saturating_sub(1)
+            .min(self.line_count().saturating_sub(1));
+        let start = self.line_start_byte(idx);
+        self.set_cursor_byte(start, false);
+    }
+
+    // --- Cursor Motions ---
+
+    pub fn move_left(&mut self, extend: bool) {
+        if !extend && let Some((a, _)) = self.selection_range() {
+            self.set_cursor_byte(a, false);
+            return;
+        }
+        if self.cursor_byte == 0 {
+            if !extend {
+                self.selection_anchor = None;
+            }
+            return;
+        }
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let line_start = self.line_start_byte(line_idx);
+        let target = if self.cursor_byte == line_start {
+            self.cursor_byte - 1
+        } else {
+            let prefix = self
+                .rope
+                .byte_slice(line_start..self.cursor_byte)
+                .to_string();
+            let g_len = prefix.graphemes(true).next_back().map_or(1, str::len);
+            self.cursor_byte - g_len
+        };
+        self.set_cursor_byte(target, extend);
+    }
+
+    pub fn move_right(&mut self, extend: bool) {
+        if !extend && let Some((_, b)) = self.selection_range() {
+            self.set_cursor_byte(b, false);
+            return;
+        }
+        let total = self.rope.byte_len();
+        if self.cursor_byte >= total {
+            if !extend {
+                self.selection_anchor = None;
+            }
+            return;
+        }
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (_, line_end) = self.line_content_range(line_idx);
+        let target = if self.cursor_byte >= line_end {
+            (self.cursor_byte + 1).min(total)
+        } else {
+            let rest = self.rope.byte_slice(self.cursor_byte..line_end).to_string();
+            let g_len = rest.graphemes(true).next().map_or(1, str::len);
+            self.cursor_byte + g_len
+        };
+        self.set_cursor_byte(target, extend);
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        if self.cursor_byte == 0 {
+            if !extend {
+                self.selection_anchor = None;
+            }
+            return;
+        }
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let line_start = self.line_start_byte(line_idx);
+        if self.cursor_byte == line_start {
+            self.set_cursor_byte(self.cursor_byte - 1, extend);
+            return;
+        }
+        let prefix = self
+            .rope
+            .byte_slice(line_start..self.cursor_byte)
+            .to_string();
+        let bytes = prefix.as_bytes();
+        let mut idx = bytes.len();
+        while idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            idx -= 1;
+        }
+        if idx > 0 {
+            let is_word = is_word_byte(bytes[idx - 1]);
+            while idx > 0
+                && !bytes[idx - 1].is_ascii_whitespace()
+                && is_word_byte(bytes[idx - 1]) == is_word
+            {
+                idx -= 1;
+            }
+        }
+        let target = self.clamp_to_char_boundary(line_start + idx);
+        self.set_cursor_byte(target, extend);
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        let total = self.rope.byte_len();
+        if self.cursor_byte >= total {
+            if !extend {
+                self.selection_anchor = None;
+            }
+            return;
+        }
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (_, line_end) = self.line_content_range(line_idx);
+        if self.cursor_byte >= line_end {
+            self.set_cursor_byte((self.cursor_byte + 1).min(total), extend);
+            return;
+        }
+        let rest = self.rope.byte_slice(self.cursor_byte..line_end).to_string();
+        let bytes = rest.as_bytes();
+        let mut idx = 0;
+        if idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+            let is_word = is_word_byte(bytes[idx]);
+            while idx < bytes.len()
+                && !bytes[idx].is_ascii_whitespace()
+                && is_word_byte(bytes[idx]) == is_word
+            {
+                idx += 1;
+            }
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let target = self.clamp_to_char_boundary(self.cursor_byte + idx);
+        self.set_cursor_byte(target, extend);
+    }
+
+    /// Smart Home (Notepad++ behavior): toggles between first non-whitespace char and col 0.
+    pub fn move_line_home(&mut self, extend: bool) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (a, b) = self.line_content_range(line_idx);
+        let line = self.rope.byte_slice(a..b).to_string();
+        let first_non_ws = line
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(0, |(idx, _)| idx);
+        let target = if self.cursor_byte == a + first_non_ws || first_non_ws == 0 {
+            a
+        } else {
+            a + first_non_ws
+        };
+        self.set_cursor_byte(target, extend);
+    }
+
+    pub fn move_line_end(&mut self, extend: bool) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (_, b) = self.line_content_range(line_idx);
+        self.set_cursor_byte(b, extend);
+    }
+
+    pub fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
+        let pos = self.cursor_position();
+        let cur_line = pos.line - 1;
+        let col = self.preferred_col.unwrap_or(pos.column - 1);
+        let target_line = if delta_lines < 0 {
+            cur_line.saturating_sub(delta_lines.unsigned_abs())
+        } else {
+            (cur_line + delta_lines as usize).min(self.line_count().saturating_sub(1))
+        };
+        let target = self.byte_at_line_col(target_line, col);
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor_byte);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.cursor_byte = target;
+        self.preferred_col = Some(col);
+    }
+
+    pub fn move_doc_start(&mut self, extend: bool) {
+        self.set_cursor_byte(0, extend);
+    }
+
+    pub fn move_doc_end(&mut self, extend: bool) {
+        self.set_cursor_byte(self.rope.byte_len(), extend);
+    }
+
+    /// Select the word under `byte_offset` (double-click).
+    pub fn select_word_at(&mut self, byte_offset: usize) {
+        let b = self.clamp_to_char_boundary(byte_offset);
+        let line_idx = self.line_of_byte(b);
+        let (la, lb) = self.line_content_range(line_idx);
+        let line = self.rope.byte_slice(la..lb).to_string();
+        let rel = b.saturating_sub(la).min(line.len());
+        let bytes = line.as_bytes();
+        if bytes.is_empty() {
+            self.set_cursor_byte(la, false);
+            return;
+        }
+        let probe = rel.min(bytes.len().saturating_sub(1));
+        let target_is_word = is_word_byte(bytes[probe]);
+        let mut s = probe;
+        while s > 0
+            && is_word_byte(bytes[s - 1]) == target_is_word
+            && !bytes[s - 1].is_ascii_whitespace()
+        {
+            s -= 1;
+        }
+        let mut e = probe + 1;
+        while e < bytes.len()
+            && is_word_byte(bytes[e]) == target_is_word
+            && !bytes[e].is_ascii_whitespace()
+        {
+            e += 1;
+        }
+        self.set_selection(
+            self.clamp_to_char_boundary(la + s),
+            self.clamp_to_char_boundary(la + e),
+        );
+    }
+
+    /// Select the full line at `byte_offset` (triple-click).
+    pub fn select_line_at(&mut self, byte_offset: usize) {
+        let line_idx = self.line_of_byte(byte_offset);
+        let a = self.line_start_byte(line_idx);
+        let next = if line_idx + 1 < self.line_count() {
+            self.line_start_byte(line_idx + 1)
+        } else {
+            self.rope.byte_len()
+        };
+        self.set_selection(a, next);
+    }
+
+    // --- Edits ---
 
     /// Insert text at cursor (replacing active selection if present).
     pub fn insert_text(&mut self, text: &str) {
@@ -317,6 +640,21 @@ impl Document {
         self.apply_replace(start, end, text, coalesce);
     }
 
+    /// Insert newline preserving current line's leading indentation.
+    pub fn insert_newline_auto_indent(&mut self) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (a, b) = self.line_content_range(line_idx);
+        let line = self.rope.byte_slice(a..b).to_string();
+        let indent: String = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let mut insertion = String::with_capacity(1 + indent.len());
+        insertion.push('\n');
+        insertion.push_str(&indent);
+        self.insert_text(&insertion);
+    }
+
     /// Delete one grapheme (or active selection) backward from the cursor.
     pub fn backspace(&mut self) {
         if let Some((start, end)) = self.selection_range() {
@@ -326,10 +664,10 @@ impl Document {
         if self.cursor_byte == 0 {
             return;
         }
-        let line_idx = self.rope.line_of_byte(self.cursor_byte);
-        let line_start = self.rope.byte_of_line(line_idx);
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let line_start = self.line_start_byte(line_idx);
         let prev_byte = if self.cursor_byte == line_start {
-            self.cursor_byte - 1 // cross `\n`
+            self.cursor_byte - 1
         } else {
             let prefix = self
                 .rope
@@ -346,6 +684,19 @@ impl Document {
         );
     }
 
+    pub fn delete_word_backward(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.apply_replace(start, end, "", CoalesceKind::None);
+            return;
+        }
+        let end = self.cursor_byte;
+        self.move_word_left(false);
+        let start = self.cursor_byte;
+        if start < end {
+            self.apply_replace(start, end, "", CoalesceKind::None);
+        }
+    }
+
     /// Delete one grapheme (or active selection) forward from the cursor.
     pub fn delete_forward(&mut self) {
         if let Some((start, end)) = self.selection_range() {
@@ -356,19 +707,126 @@ impl Document {
         if self.cursor_byte >= total {
             return;
         }
-        let next_nl = self.rope.byte_slice(self.cursor_byte..total);
-        let first_line = next_nl
-            .lines()
-            .next()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let next_byte = if first_line.is_empty() {
-            self.cursor_byte + 1
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (_, line_end) = self.line_content_range(line_idx);
+        let next_byte = if self.cursor_byte >= line_end {
+            (self.cursor_byte + 1).min(total)
         } else {
-            let g_len = first_line.graphemes(true).next().map_or(1, str::len);
+            let rest = self.rope.byte_slice(self.cursor_byte..line_end).to_string();
+            let g_len = rest.graphemes(true).next().map_or(1, str::len);
             self.cursor_byte + g_len
         };
         self.apply_replace(self.cursor_byte, next_byte, "", CoalesceKind::None);
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if let Some((start, end)) = self.selection_range() {
+            self.apply_replace(start, end, "", CoalesceKind::None);
+            return;
+        }
+        let start = self.cursor_byte;
+        self.move_word_right(false);
+        let end = self.cursor_byte;
+        if start < end {
+            self.apply_replace(start, end, "", CoalesceKind::None);
+        }
+    }
+
+    /// Notepad++ `Ctrl+D`: duplicate current selection, or duplicate current line below.
+    pub fn duplicate_line_or_selection(&mut self) {
+        if let Some((a, b)) = self.selection_range() {
+            let sel = self.rope.byte_slice(a..b).to_string();
+            self.apply_replace(b, b, &sel, CoalesceKind::None);
+            self.set_selection(b, b + sel.len());
+            return;
+        }
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let (a, b) = self.line_content_range(line_idx);
+        let line_str = self.rope.byte_slice(a..b).to_string();
+        let insert_text = format!("\n{line_str}");
+        self.apply_replace(b, b, &insert_text, CoalesceKind::None);
+    }
+
+    /// Notepad++ `Ctrl+L`: delete the entire current line.
+    pub fn delete_current_line(&mut self) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let total = self.line_count();
+        let a = self.line_start_byte(line_idx);
+        let b = if line_idx + 1 < total {
+            self.line_start_byte(line_idx + 1)
+        } else {
+            self.rope.byte_len()
+        };
+        let del_start = if line_idx + 1 == total && a > 0 {
+            a - 1
+        } else {
+            a
+        };
+        if del_start < b {
+            self.apply_replace(del_start, b, "", CoalesceKind::None);
+        }
+    }
+
+    /// Move current line up (`false`) or down (`true`) (`Ctrl+Shift+Up` / `Ctrl+Shift+Down`).
+    pub fn move_current_line(&mut self, down: bool) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let total = self.line_count();
+        if (!down && line_idx == 0) || (down && line_idx + 1 >= total) {
+            return;
+        }
+        let other_idx = if down { line_idx + 1 } else { line_idx - 1 };
+        let top_idx = line_idx.min(other_idx);
+        let bot_idx = line_idx.max(other_idx);
+        let (ta, tb) = self.line_content_range(top_idx);
+        let (ba, bb) = self.line_content_range(bot_idx);
+        let top_text = self.rope.byte_slice(ta..tb).to_string();
+        let bot_text = self.rope.byte_slice(ba..bb).to_string();
+        let col_offset = self
+            .cursor_byte
+            .saturating_sub(self.line_start_byte(line_idx));
+        let swapped = format!("{bot_text}\n{top_text}");
+        self.apply_replace(ta, bb, &swapped, CoalesceKind::None);
+        let target_line = if down { line_idx + 1 } else { line_idx - 1 };
+        let (na, nb) = self.line_content_range(target_line);
+        let clamped = (na + col_offset).min(nb);
+        self.set_cursor_byte(self.clamp_to_char_boundary(clamped), false);
+    }
+
+    /// Indent or unindent (`Shift+Tab`) current line or selected lines by 4 spaces.
+    pub fn indent_selection(&mut self, unindent: bool) {
+        let (sel_start, sel_end) = self
+            .selection_range()
+            .unwrap_or((self.cursor_byte, self.cursor_byte));
+        if !unindent && sel_start == sel_end {
+            self.insert_text("    ");
+            return;
+        }
+        let first_line = self.line_of_byte(sel_start);
+        let last_line = self.line_of_byte(sel_end);
+        let (block_start, _) = self.line_content_range(first_line);
+        let (_, block_end) = self.line_content_range(last_line);
+        let block = self.rope.byte_slice(block_start..block_end).to_string();
+        let updated: Vec<String> = block
+            .split('\n')
+            .map(|line| {
+                if unindent {
+                    if let Some(rest) = line.strip_prefix("    ") {
+                        rest.to_owned()
+                    } else if let Some(rest) = line.strip_prefix('\t') {
+                        rest.to_owned()
+                    } else {
+                        line.trim_start_matches(' ').to_owned()
+                    }
+                } else {
+                    format!("    {line}")
+                }
+            })
+            .collect();
+        let joined = updated.join("\n");
+        self.apply_replace(block_start, block_end, &joined, CoalesceKind::None);
+        if first_line != last_line {
+            self.set_selection(block_start, block_start + joined.len());
+        }
     }
 
     /// Undo the latest transaction.
@@ -420,8 +878,6 @@ impl Document {
         let count = matches.len();
         let cursor_before = self.cursor_byte;
 
-        // Build edits in reverse order so earlier offsets stay valid when applied sequentially,
-        // or compute resulting string in one O(N) pass for maximum speed on thousands of matches.
         let src = self.rope.to_string();
         let mut out = String::with_capacity(src.len());
         let mut last = 0usize;
@@ -433,9 +889,10 @@ impl Document {
         out.push_str(&src[last..]);
 
         self.rope.replace(0..self.rope.byte_len(), &out);
-        let cursor_after = cursor_before.min(self.rope.byte_len());
+        let cursor_after = self.clamp_to_char_boundary(cursor_before.min(self.rope.byte_len()));
         self.cursor_byte = cursor_after;
         self.selection_anchor = None;
+        self.preferred_col = None;
         self.history.push(Transaction {
             edits: vec![TextEdit {
                 offset: 0,
@@ -462,6 +919,7 @@ impl Document {
         let cursor_after = start + inserted.len();
         self.cursor_byte = cursor_after;
         self.selection_anchor = None;
+        self.preferred_col = None;
         self.history.push(Transaction {
             edits: vec![TextEdit {
                 offset: start,
@@ -481,6 +939,7 @@ impl Document {
         }
         self.cursor_byte = self.clamp_to_char_boundary(tx.cursor_after);
         self.selection_anchor = None;
+        self.preferred_col = None;
     }
 
     fn clamp_to_char_boundary(&self, byte: usize) -> usize {
@@ -490,4 +949,8 @@ impl Document {
         }
         b
     }
+}
+
+const fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }

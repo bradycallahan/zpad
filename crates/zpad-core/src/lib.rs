@@ -129,4 +129,46 @@ mod tests {
         assert_eq!(rows[0].1.len(), 512);
         assert!(rows[0].2);
     }
+
+    #[test]
+    fn notepad_pp_line_ops_and_motions() {
+        let mut doc = Document::from_text(
+            "1",
+            "test.txt",
+            None,
+            "  alpha\nbeta\ngamma\n",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        assert_eq!(doc.line_count(), 4); // trailing empty line after final \n
+        doc.move_line_home(false);
+        assert_eq!(
+            doc.cursor_position(),
+            CursorPosition {
+                line: 1,
+                column: 3,
+                byte_offset: 2
+            }
+        );
+        doc.move_line_home(false);
+        assert_eq!(
+            doc.cursor_position(),
+            CursorPosition {
+                line: 1,
+                column: 1,
+                byte_offset: 0
+            }
+        );
+
+        doc.duplicate_line_or_selection();
+        assert_eq!(doc.text(), "  alpha\n  alpha\nbeta\ngamma\n");
+
+        doc.delete_current_line();
+        assert_eq!(doc.text(), "  alpha\nbeta\ngamma\n");
+
+        doc.goto_line(2);
+        assert_eq!(doc.cursor_position().line, 2);
+        doc.move_current_line(true);
+        assert_eq!(doc.text(), "  alpha\ngamma\nbeta\n");
+    }
 }

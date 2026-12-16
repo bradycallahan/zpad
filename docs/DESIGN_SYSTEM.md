@@ -87,17 +87,22 @@ Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, 
 - `UI Caption / Status Bar`: `12 px` (line-height `16 px`)
 - `UI Body / Tabs / Inputs`: `13 px` (line-height `18 px`)
 - `Editor Default`: `14 px` (line-height `1.45×` = ~`20 px`, user-zoomable `9 px`–`48 px`)
-- **Chrome Heights (Compact Utility Density)**:
-  - Tab Bar: `34 px` height; tab padding `0 12 px`; max tab width `220 px` with middle-elided filename; active tab marked by a crisp `2 px` top bar in `accent.primary`.
-  - Find/Replace Bar (inline top-right or top strip): `36 px` row height, `6 px` border radius on inputs, `4 px` gap between toggle pills (`.*` Regex, `Aa` Case, `\b` Whole Word).
-  - Status Bar: `24 px` height, monospace-aligned numeric segments (`Ln 42, Col 18` | `Sel 0` | `12.4 KB` | `CRLF` | `UTF-8`), clickable segments for quick EOL/encoding conversion.
-  - Scrollbar: `10 px` track, subtle thumb (`border.subtle` / `text.muted`), widening gently on hover (`12 px`); no intrusive minimap by default.
+- **Chrome Heights & Integrated Layout (Compact Utility Density)**:
+  - **Custom Integrated Title Bar (`34 px`)**: Frameless window chrome hosting the `18×18` Zpad emblem, flat menu triggers (`File`, `Edit`, `Search`, `View`, `Tools`), draggable centered title (`<file> — Zpad`), and native-proportioned Windows 11 caption buttons (`—`, `□`, `✕` with `#C42B1C` close hover). All global file/edit/search/view/tools actions live inside these dropdown menus rather than cluttered toolbar pills.
+  - **Tab Strip (`32 px`)**: Pure document tabs + `+` button. Active tab uses `bg.canvas` (merging seamlessly with the editor below) and a crisp `2 px` top bar in `accent.primary`; inactive tabs sit on `bg.chrome` with `1 px` vertical separators and `status.dirty` (`●`) markers.
+  - **Line-Number Gutter**: Synchronized dynamic-width gutter (`bg.gutter`, `1 px` `border.subtle` divider), right-aligned tabular monospace line numbers (`text.muted`, active line highlighted in `text.primary`), and `bg.active_line` spanning gutter + editor canvas.
+  - **Find/Replace & Go-To-Line Strip**: Slim on-demand strip only shown when invoked (`Ctrl+F`, `Ctrl+H`, `Ctrl+G`), `4 px` border radius on inputs, `4 px` gap between toggle pills (`Aa` Case, `.*` Regex, `\b` Whole Word).
+  - **Status Bar (`24 px`)**: Monospace-aligned numeric segments (`Ln X, Col Y   Sel Z` | `N lines · Size` | Zoom `%` | `CRLF`/`LF` | `UTF-8`), clickable for quick zoom reset and EOL/encoding switching.
+  - **Scrollbar**: `10 px` track with subtle thumb (`text.muted` at 45% alpha); no intrusive minimap by default.
 
 ---
 
 ## 4. Interaction & UX Principles
 
-1. **Zero modal interruptions on scratchpads**: Closing Zpad or closing an `Untitled N` scratchpad with persisted session enabled never ambushes the user with "Save changes?" unless explicitly closing a disk-backed file or deleting an unsaved scratch tab via explicit discard.
-2. **Keyboard-first parity**: Standard Windows/Notepad++ shortcuts (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+W`, `Ctrl+Tab`, `Ctrl+F`, `Ctrl+H`, `Ctrl+G` Go to Line, `Ctrl+D` Duplicate Line, `Ctrl+Shift+P` Command/Transform Palette).
+1. **Zero modal interruptions on scratchpads**: Closing Zpad or closing an `Untitled N` scratchpad with persisted session enabled never ambushes the user with "Save changes?" unless explicitly discarding.
+2. **Notepad++ Keyboard Parity**:
+   - File & Tabs: `Ctrl+N` (New), `Ctrl+O` (Open), `Ctrl+S` (Save), `Ctrl+Alt+S` (Save As), `Ctrl+Shift+S` (Save All), `Ctrl+W` / `Ctrl+F4` (Close Tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+PageUp` / `Ctrl+PageDown` (Cycle Tabs).
+   - Editing: `Ctrl+Z` / `Ctrl+Y` (Undo/Redo), `Ctrl+D` (Duplicate Line/Selection), `Ctrl+L` (Delete Line), `Ctrl+Shift+Up/Down` (Move Line), `Home` (Smart Home toggling first non-whitespace & col 0), `Tab`/`Shift+Tab` (Indent/Unindent), `Enter` (Auto-indent).
+   - Search & View: `Ctrl+F` (Find), `Ctrl+H` (Replace), `F3` / `Shift+F3` (Find Next/Prev), `Ctrl+G` (Go to Line), `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+/` & `Ctrl+Wheel` (Zoom).
 3. **Predictable status feedback**: Large-file plain-text fallback (>10 MB) and lossy-encoding detection show a compact, dismissible status pill—never a blocking modal dialog.
 4. **Accessible contrast**: All primary UI text and active controls maintain $\ge 4.5:1$ contrast against their surface in both *Zpad Slate* and *Zpad Paper*.

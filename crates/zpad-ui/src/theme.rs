@@ -4,17 +4,18 @@
 
 use iced::border::Radius;
 use iced::theme::Palette as IcedPalette;
-use iced::widget::{button, container, text_editor, text_input};
-use iced::{Background, Border, Color, Theme, color};
+use iced::widget::{button, container, text_input};
+use iced::{Background, Border, Color, Shadow, Theme, Vector, color};
 use zpad_session::ThemeMode;
 
 /// Spacing and layout constants (4 px base grid) from `docs/DESIGN_SYSTEM.md`.
 pub mod metrics {
-    pub const TAB_BAR_HEIGHT: f32 = 36.0;
+    pub const TITLE_BAR_HEIGHT: f32 = 34.0;
+    pub const TAB_BAR_HEIGHT: f32 = 32.0;
     pub const STATUS_BAR_HEIGHT: f32 = 24.0;
-    pub const EDITOR_FONT_SIZE: f32 = 14.0;
-    pub const UI_FONT_SIZE: f32 = 13.0;
-    pub const CAPTION_FONT_SIZE: f32 = 12.0;
+    pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
+    pub const UI_FONT_SIZE: f32 = 12.5;
+    pub const CAPTION_FONT_SIZE: f32 = 11.5;
 }
 
 /// Complete semantic color palette for a Zpad theme.
@@ -24,7 +25,11 @@ pub struct ZpadPalette {
     pub bg_chrome: Color,
     pub bg_elevated: Color,
     pub bg_hover: Color,
+    pub bg_gutter: Color,
+    pub bg_active_line: Color,
     pub bg_selection: Color,
+    pub bg_match: Color,
+    pub bg_match_active: Color,
     pub border_subtle: Color,
     pub border_focus: Color,
     pub text_primary: Color,
@@ -45,7 +50,11 @@ impl ZpadPalette {
         bg_chrome: color!(0x161B26),
         bg_elevated: color!(0x1E2636),
         bg_hover: color!(0x252F44),
+        bg_gutter: color!(0x131824),
+        bg_active_line: color!(0x1B2233),
         bg_selection: Color::from_rgba(0.149, 0.310, 0.471, 0.55),
+        bg_match: Color::from_rgba(0.976, 0.451, 0.086, 0.24),
+        bg_match_active: Color::from_rgba(0.976, 0.451, 0.086, 0.52),
         border_subtle: color!(0x263044),
         border_focus: color!(0xF97316),
         text_primary: color!(0xE6ECF5),
@@ -65,7 +74,11 @@ impl ZpadPalette {
         bg_chrome: color!(0xEFF2F7),
         bg_elevated: color!(0xFFFFFF),
         bg_hover: color!(0xE2E8F0),
+        bg_gutter: color!(0xF4F6FA),
+        bg_active_line: color!(0xF1F5FB),
         bg_selection: Color::from_rgba(0.749, 0.859, 0.996, 0.75),
+        bg_match: Color::from_rgba(0.992, 0.729, 0.455, 0.45),
+        bg_match_active: Color::from_rgba(0.976, 0.451, 0.086, 0.42),
         border_subtle: color!(0xCBD5E1),
         border_focus: color!(0xEA580C),
         text_primary: color!(0x0F172A),
@@ -108,10 +121,23 @@ impl ZpadPalette {
 pub fn chrome_bar_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.bg_chrome)),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn menu_popup_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.bg_elevated)),
         border: Border {
             color: p.border_subtle,
-            width: 0.0,
-            radius: Radius::default(),
+            width: 1.0,
+            radius: Radius::from(6.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 16.0,
         },
         text_color: Some(p.text_primary),
         ..Default::default()
@@ -132,13 +158,86 @@ pub fn accent_rule_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
+pub fn menu_trigger_style(
+    p: ZpadPalette,
+    open: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if open {
+            Some(Background::Color(p.bg_elevated))
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(p.bg_hover))
+                }
+                _ => None,
+            }
+        };
+        button::Style {
+            background: bg,
+            text_color: if open {
+                p.text_primary
+            } else {
+                p.text_secondary
+            },
+            border: Border {
+                radius: Radius::from(4.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn menu_item_style(p: ZpadPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                Some(Background::Color(p.bg_hover))
+            }
+            _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.text_primary,
+            border: Border {
+                radius: Radius::from(4.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn window_control_style(
+    p: ZpadPalette,
+    is_close: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (bg, fg) = match status {
+            button::Status::Hovered | button::Status::Pressed if is_close => {
+                (Some(Background::Color(color!(0xC42B1C))), Color::WHITE)
+            }
+            button::Status::Hovered | button::Status::Pressed => {
+                (Some(Background::Color(p.bg_hover)), p.text_primary)
+            }
+            _ => (None, p.text_secondary),
+        };
+        button::Style {
+            background: bg,
+            text_color: fg,
+            ..Default::default()
+        }
+    }
+}
+
 pub fn tab_button_style(
     p: ZpadPalette,
     active: bool,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let bg = if active {
-            p.bg_elevated
+            p.bg_canvas
         } else {
             match status {
                 button::Status::Hovered | button::Status::Pressed => p.bg_hover,
@@ -152,11 +251,7 @@ pub fn tab_button_style(
             } else {
                 p.text_secondary
             },
-            border: Border {
-                color: p.border_subtle,
-                width: 0.0,
-                radius: Radius::from(4.0),
-            },
+            border: Border::default(),
             ..Default::default()
         }
     }
@@ -189,7 +284,7 @@ pub fn subtle_button_style(
                     p.border_subtle
                 },
                 width: 1.0,
-                radius: Radius::from(5.0),
+                radius: Radius::from(4.0),
             },
             ..Default::default()
         }
@@ -228,22 +323,12 @@ pub fn input_style(p: ZpadPalette) -> impl Fn(&Theme, text_input::Status) -> tex
             border: Border {
                 color: border_color,
                 width: 1.0,
-                radius: Radius::from(6.0),
+                radius: Radius::from(4.0),
             },
             icon: p.text_secondary,
             placeholder: p.text_muted,
             value: p.text_primary,
             selection: p.bg_selection,
         }
-    }
-}
-
-pub fn editor_style(p: ZpadPalette) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
-    move |_, _| text_editor::Style {
-        background: Background::Color(p.bg_canvas),
-        border: Border::default(),
-        placeholder: p.text_muted,
-        value: p.text_primary,
-        selection: p.bg_selection,
     }
 }

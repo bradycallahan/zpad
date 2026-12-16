@@ -14,14 +14,13 @@ Record every major stack, dependency, and design choice here so agents understan
 - **Decision**: Use `crop 0.4` inside `zpad-core` wrapped behind Zpad's own `Buffer` / `Document` API.
 - **Rationale**: `crop` provides $O(\log N)$ edits and $O(1)$ thread-safe Copy-on-Write (`Arc`-backed) snapshots without paying memory overhead for UTF-16 LSP indices (since LSP is an explicit non-goal). Wrapping it inside `zpad-core` lets us add a chunked/sparse-index backend for multi-GB logs in Phase 2 without breaking `zpad-ui`.
 
-## ADR-003: GUI Framework for Phase 1 (`iced 0.14`)
-- **Status**: Accepted for Phase 1 (`zpad-ui` only; isolated from `zpad-core` and `zpad-session`)
-- **Decision**: Start `zpad-ui` on `iced 0.14` (`wgpu` + `tiny-skia` software fallback + `cosmic-text` shaping via `winit`), strictly consuming `zpad-core` and `zpad-session` through clean state boundaries.
-- **Phase 1 Viewport Note**: While `zpad-core` already stores full files inside `crop::Rope` and exposes `viewport_lines(start, count, max_line_bytes)`, `iced::widget::text_editor::Content` holds its own full buffer copy. Therefore Phase 1 enforces a `2 MB` read-only preview safeguard in `zpad-ui` for massive files until Phase 2 replaces the stock widget with a custom virtualized `cosmic-text` canvas + synchronized line-number gutter.
+## ADR-003: GUI Framework & Custom Virtualized Editor (`iced 0.14` + `EditorView`)
+- **Status**: Accepted (`zpad-ui` only; isolated from `zpad-core` and `zpad-session`)
+- **Decision**: Use `iced 0.14` (`wgpu` + `tiny-skia` software fallback) with a **custom frameless integrated title bar** (`decorations: false`, titlebar dropdown menus, native-style window controls) and a **custom virtualized `EditorView` widget** (`crates/zpad-ui/src/editor_widget.rs`) directly backed by `zpad_core::Document`.
 - **Rationale**:
-  - `iced 0.14` compiles cleanly on Windows MSVC with both DX12/Vulkan hardware acceleration and automatic `tiny-skia` CPU fallback (ensuring reliable startup even in virtualized/headless Windows environments).
-  - Native `cosmic-text` integration handles font fallback, Unicode/RTL, and `winit` IME out of the box.
-  - Clean Elm state separation makes it straightforward to replace or upgrade `zpad-ui` (or evaluate `gpui 0.3` later) without rewriting `zpad-core`, `zpad-session`, or `docs/DESIGN_SYSTEM.md`.
+  - Replacing stock `iced::widget::text_editor` with our own `EditorView` eliminates whole-buffer duplication, removes the 2 MB preview cap, provides a true synchronized line-number gutter + active-line highlight + search match highlights, and enables exact Notepad++ keyboard/selection semantics.
+  - Integrating `File / Edit / Search / View / Tools` menus directly into the custom `34 px` title bar keeps the tab bar and editor canvas uncluttered and professional.
+  - Clean Elm state separation keeps `zpad-core` and `zpad-session` 100% independent of `iced`.
 
 ## ADR-004: Pure-Rust Deterministic Icon Pipeline
 - **Status**: Accepted
