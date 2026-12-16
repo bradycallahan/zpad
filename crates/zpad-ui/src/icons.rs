@@ -34,6 +34,7 @@ pub enum ChromeIconKind {
     Command = 13,
     Compare = 14,
     Hex = 15,
+    ChevronRight = 16,
 }
 
 type IconCacheMap = HashMap<(u8, u32, u32), image::Handle>;
@@ -329,6 +330,12 @@ fn rasterize_sdf_icon(kind: ChromeIconKind, px: u32, color: Color) -> image::Han
                     let sw = (s / 24.0) * 1.3;
                     let d1 = sd_seg(fx, fy, s * 0.25, s * 0.37, half, s * 0.65) - sw;
                     let d2 = sd_seg(fx, fy, half, s * 0.65, s * 0.75, s * 0.37) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::ChevronRight => {
+                    let sw = (s / 24.0) * 1.3;
+                    let d1 = sd_seg(fx, fy, s * 0.37, s * 0.25, s * 0.65, half) - sw;
+                    let d2 = sd_seg(fx, fy, s * 0.65, half, s * 0.37, s * 0.75) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::Palette => {

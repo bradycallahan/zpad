@@ -83,9 +83,23 @@ enum MenuKind {
     Tools,
     Compare,
     Theme,
-    Recent,
     Language,
     TabContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmenuKind {
+    RecentFiles,
+    ConvertCase,
+    CopyPath,
+    Bookmarks,
+    ColorTheme,
+    SyntaxLanguage,
+    SortLines,
+    LineCleanup,
+    EncodeDecode,
+    Format,
+    Hashes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +173,10 @@ enum Message {
     ToggleMaximizeWindow,
     CloseWindow,
     ToggleMenu(MenuKind),
+    OpenSubmenu(Option<SubmenuKind>),
     CloseMenu,
+    WindowFocused,
+    IgnoreExternalChange,
     Editor(EditorEvent),
     SplitPaneEditor(bool, EditorEvent),
     InsertDateTime,
@@ -194,7 +211,6 @@ enum Message {
     SaveAllTabs,
     OpenContainingFolder,
     CopyPathInfo(u8),
-    ToggleTheme,
     SetTheme(String),
     TogglePreferences,
     SetTabWidth(usize),
@@ -208,7 +224,7 @@ enum Message {
     ToggleTailMonitoring,
     TailTick,
     ShowSummary,
-    CycleLanguage,
+    CopySummary(String),
     SetLanguage(SyntaxLanguage),
     OpenFindBar(bool),
     OpenFindInFilesBar,
@@ -246,6 +262,7 @@ enum Message {
     InverseBookmarks,
     ClearBookmarks,
     StartCompareWith(usize),
+    CompareWithDiskFile,
     CloseCompare,
     CycleLineEnding,
     CycleEncoding,
@@ -288,7 +305,6 @@ enum PaletteAction {
     ToggleDistractionFree,
     ToggleTail,
     ShowSummary,
-    ToggleTheme,
     SetTheme(String),
     OpenPreferences,
     ZoomIn,
@@ -305,6 +321,8 @@ enum PaletteAction {
     Transform(TransformKind),
     SwitchTab(usize),
     CompareTab(usize),
+    CompareDiskFile,
+    OpenRecent(PathBuf),
 }
 
 struct PaletteCommand {
@@ -341,6 +359,7 @@ struct ZpadApp {
     last_tail_check: Instant,
     editor_focused: bool,
     open_menu: Option<MenuKind>,
+    open_submenu: Option<SubmenuKind>,
     session: Option<SessionStore>,
     highlight_cache: RefCell<HighlightCache>,
     show_find: bool,
@@ -367,7 +386,9 @@ struct ZpadApp {
     secondary_focused: bool,
     context_tab: Option<usize>,
     confirm_close_tab: Option<usize>,
+    external_change_tab: Option<usize>,
     show_settings: bool,
+    show_summary: bool,
     config: AppConfig,
     status_notice: Option<(String, bool)>,
     modifiers: keyboard::Modifiers,
@@ -467,6 +488,7 @@ impl ZpadApp {
             last_tail_check: Instant::now(),
             editor_focused: true,
             open_menu: None,
+            open_submenu: None,
             session,
             highlight_cache: RefCell::new(HighlightCache::new()),
             show_find: false,
@@ -493,7 +515,9 @@ impl ZpadApp {
             secondary_focused: false,
             context_tab: None,
             confirm_close_tab: None,
+            external_change_tab: None,
             show_settings: false,
+            show_summary: false,
             config,
             status_notice: notice,
             modifiers: keyboard::Modifiers::empty(),
@@ -529,6 +553,7 @@ impl ZpadApp {
                 iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
                     Some(Message::MouseWheel(delta))
                 }
+                iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
                 _ => None,
             }),
             Subscription::run(ipc_subscription),
@@ -585,15 +610,37 @@ impl ZpadApp {
                 return iced::exit();
             }
             Message::ToggleMenu(kind) => {
+                self.open_submenu = None;
                 self.open_menu = if self.open_menu == Some(kind) {
                     None
                 } else {
                     Some(kind)
                 };
             }
+            Message::OpenSubmenu(sub) => {
+                if self.open_menu.is_some() {
+                    self.open_submenu = sub;
+                }
+            }
             Message::CloseMenu => {
                 self.open_menu = None;
+                self.open_submenu = None;
                 self.context_tab = None;
+            }
+            Message::WindowFocused => {
+                if !self.tail_monitoring {
+                    let idx = self.focused_tab_idx();
+                    if self.tabs[idx].has_changed_on_disk() {
+                        self.external_change_tab = Some(idx);
+                    }
+                }
+            }
+            Message::IgnoreExternalChange => {
+                if let Some(idx) = self.external_change_tab.take()
+                    && idx < self.tabs.len()
+                {
+                    self.tabs[idx].acknowledge_disk_state();
+                }
             }
             Message::Editor(ev) => {
                 self.open_menu = None;
@@ -839,10 +886,16 @@ impl ZpadApp {
             }
             Message::ReloadActiveTab => {
                 self.open_menu = None;
-                let doc = &mut self.tabs[self.active_tab];
+                self.open_submenu = None;
+                let idx = self.focused_tab_idx();
+                let doc = &mut self.tabs[idx];
                 match doc.reload_from_disk() {
                     Ok(true) => {
                         let title = doc.title().to_owned();
+                        if self.external_change_tab == Some(idx) {
+                            self.external_change_tab = None;
+                        }
+                        self.refresh_hex_cache();
                         self.persist_session();
                         self.status_notice = Some((format!("Reloaded {title}"), false));
                     }
@@ -920,15 +973,9 @@ impl ZpadApp {
                 self.status_notice = Some((format!("Copied: {value}"), false));
                 return clipboard::write(value);
             }
-            Message::ToggleTheme => {
-                self.open_menu = None;
-                self.active_theme_id = self.theme_registry.next_theme_id(&self.active_theme_id);
-                let name = self.active_theme().name.clone();
-                self.persist_session();
-                self.status_notice = Some((format!("Theme: {name}"), false));
-            }
             Message::SetTheme(theme_id) => {
                 self.open_menu = None;
+                self.open_submenu = None;
                 let resolved = self.theme_registry.get(&theme_id).id.clone();
                 self.active_theme_id = resolved;
                 let name = self.active_theme().name.clone();
@@ -1040,40 +1087,24 @@ impl ZpadApp {
             }
             Message::ShowSummary => {
                 self.open_menu = None;
-                let stats = summarize_text(&self.tabs[self.active_tab].text());
-                self.status_notice = Some((
-                    format!(
-                        "Summary — {} words · {} chars ({} non-space) · {} lines · {}",
-                        stats.words,
-                        stats.chars,
-                        stats.chars_no_spaces,
-                        stats.lines,
-                        format_bytes(stats.bytes),
-                    ),
-                    false,
-                ));
+                self.open_submenu = None;
+                self.show_settings = false;
+                self.show_palette = false;
+                self.confirm_close_tab = None;
+                self.show_summary = true;
+                self.editor_focused = false;
             }
-            Message::CycleLanguage => {
-                self.open_menu = None;
-                let presets = [
-                    SyntaxLanguage::Auto,
-                    SyntaxLanguage::PlainText,
-                    SyntaxLanguage::Named("Rust".to_owned()),
-                    SyntaxLanguage::Named("Python".to_owned()),
-                    SyntaxLanguage::Named("JavaScript".to_owned()),
-                    SyntaxLanguage::Named("JSON".to_owned()),
-                    SyntaxLanguage::Named("Markdown".to_owned()),
-                    SyntaxLanguage::Named("SQL".to_owned()),
-                    SyntaxLanguage::Named("HTML".to_owned()),
-                    SyntaxLanguage::Named("XML".to_owned()),
-                ];
-                let cur = &self.tab_languages[self.active_tab];
-                let idx = presets.iter().position(|x| x == cur).unwrap_or(0);
-                self.tab_languages[self.active_tab] = presets[(idx + 1) % presets.len()].clone();
+            Message::CopySummary(text) => {
+                self.show_summary = false;
+                self.editor_focused = true;
+                self.status_notice = Some(("Document summary copied".to_owned(), false));
+                return clipboard::write(text);
             }
             Message::SetLanguage(lang) => {
                 self.open_menu = None;
-                self.tab_languages[self.active_tab] = lang;
+                self.open_submenu = None;
+                let idx = self.focused_tab_idx();
+                self.tab_languages[idx] = lang;
             }
             Message::OpenFindBar(with_replace) => {
                 self.open_menu = None;
@@ -1213,15 +1244,18 @@ impl ZpadApp {
                     || self.show_goto
                     || self.show_palette
                     || self.show_settings
+                    || self.show_summary
                     || self.confirm_close_tab.is_some()
                     || self.distraction_free;
                 self.open_menu = None;
+                self.open_submenu = None;
                 self.show_find = false;
                 self.show_replace = false;
                 self.show_find_in_files = false;
                 self.show_goto = false;
                 self.show_palette = false;
                 self.show_settings = false;
+                self.show_summary = false;
                 self.confirm_close_tab = None;
                 self.distraction_free = false;
                 self.editor_focused = true;
@@ -1330,8 +1364,10 @@ impl ZpadApp {
             }
             Message::StartCompareWith(other_idx) => {
                 self.open_menu = None;
-                if other_idx < self.tabs.len() && other_idx != self.active_tab {
-                    let left = &self.tabs[self.active_tab];
+                self.open_submenu = None;
+                let left_idx = self.focused_tab_idx();
+                if other_idx < self.tabs.len() && other_idx != left_idx {
+                    let left = &self.tabs[left_idx];
                     let right = &self.tabs[other_idx];
                     let report = diff_texts(&left.text(), &right.text());
                     self.compare_view = Some(CompareState {
@@ -1339,6 +1375,27 @@ impl ZpadApp {
                         right_title: right.title().to_owned(),
                         report,
                     });
+                }
+            }
+            Message::CompareWithDiskFile => {
+                self.open_menu = None;
+                self.open_submenu = None;
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    let left = &self.tabs[self.focused_tab_idx()];
+                    match Document::load_from_path("cmp-disk", &path) {
+                        Ok(disk_doc) => {
+                            let report = diff_texts(&left.text(), &disk_doc.text());
+                            self.compare_view = Some(CompareState {
+                                left_title: left.title().to_owned(),
+                                right_title: disk_doc.title().to_owned(),
+                                report,
+                            });
+                        }
+                        Err(err) => {
+                            self.status_notice =
+                                Some((format!("Could not read {}: {err}", path.display()), true));
+                        }
+                    }
                 }
             }
             Message::CloseCompare => {
@@ -1574,7 +1631,6 @@ impl ZpadApp {
             PaletteAction::ToggleDistractionFree => self.update(Message::ToggleDistractionFree),
             PaletteAction::ToggleTail => self.update(Message::ToggleTailMonitoring),
             PaletteAction::ShowSummary => self.update(Message::ShowSummary),
-            PaletteAction::ToggleTheme => self.update(Message::ToggleTheme),
             PaletteAction::SetTheme(id) => self.update(Message::SetTheme(id)),
             PaletteAction::OpenPreferences => self.update(Message::TogglePreferences),
             PaletteAction::ZoomIn => self.update(Message::ZoomStep(1)),
@@ -1595,6 +1651,8 @@ impl ZpadApp {
             PaletteAction::Transform(t) => self.update(Message::ApplyTransform(t)),
             PaletteAction::SwitchTab(idx) => self.update(Message::SelectTab(idx)),
             PaletteAction::CompareTab(idx) => self.update(Message::StartCompareWith(idx)),
+            PaletteAction::CompareDiskFile => self.update(Message::CompareWithDiskFile),
+            PaletteAction::OpenRecent(path) => self.update(Message::OpenRecentPath(path)),
         }
     }
 
@@ -1723,21 +1781,17 @@ impl ZpadApp {
                 PaletteAction::ToggleDistractionFree,
             ),
             cmd("View: Monitoring (Tail -f)", "", PaletteAction::ToggleTail),
-            cmd("View: Document Summary", "", PaletteAction::ShowSummary),
-            cmd(
-                "View: Toggle Hex Viewer Mode",
-                "",
-                PaletteAction::ToggleHexView,
-            ),
+            cmd("View: Document Summary...", "", PaletteAction::ShowSummary),
+            cmd("View: Toggle Hex Viewer", "", PaletteAction::ToggleHexView),
             cmd(
                 "View: Toggle Split View",
                 "F8",
                 PaletteAction::ToggleSplitView,
             ),
             cmd(
-                "View: Toggle Dark / Light Theme",
+                "Compare: Diff Active Tab with File on Disk...",
                 "",
-                PaletteAction::ToggleTheme,
+                PaletteAction::CompareDiskFile,
             ),
             cmd(
                 "Settings: Preferences...",
@@ -1956,12 +2010,26 @@ impl ZpadApp {
             ));
         }
 
+        for path in &self.config.recent_files {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                cmds.push(cmd(
+                    format!("Recent: {name}  ({})", path.display()),
+                    "",
+                    PaletteAction::OpenRecent(path.clone()),
+                ));
+            }
+        }
+
         let q = self.palette_query.trim().to_lowercase();
         if q.is_empty() {
             return cmds;
         }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
         cmds.into_iter()
-            .filter(|c| c.label.to_lowercase().contains(&q))
+            .filter(|c| {
+                let hay = c.label.to_lowercase();
+                tokens.iter().all(|tok| hay.contains(tok))
+            })
             .collect()
     }
 
@@ -2205,6 +2273,27 @@ impl ZpadApp {
             let title_quick_actions = row![
                 button(
                     container(chrome_icon(
+                        ChromeIconKind::Search,
+                        if self.show_find {
+                            p.accent_primary
+                        } else {
+                            p.text_secondary
+                        },
+                        13.0,
+                        13.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .style(menu_trigger_style(p, self.show_find))
+                .on_press(Message::OpenFindBar(false)),
+                button(
+                    container(chrome_icon(
                         ChromeIconKind::SplitPane,
                         if self.split_tab.is_some() {
                             p.accent_primary
@@ -2224,30 +2313,6 @@ impl ZpadApp {
                 .height(Length::Fixed(26.0))
                 .style(menu_trigger_style(p, self.split_tab.is_some()))
                 .on_press(Message::ToggleSplitView),
-                button(
-                    container(chrome_icon(
-                        ChromeIconKind::Palette,
-                        if self.open_menu == Some(MenuKind::Theme) {
-                            p.accent_primary
-                        } else {
-                            p.text_secondary
-                        },
-                        13.0,
-                        13.0,
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-                )
-                .padding(0)
-                .width(Length::Fixed(28.0))
-                .height(Length::Fixed(26.0))
-                .style(menu_trigger_style(
-                    p,
-                    self.open_menu == Some(MenuKind::Theme)
-                ))
-                .on_press(Message::ToggleMenu(MenuKind::Theme)),
                 button(
                     container(chrome_icon(
                         ChromeIconKind::Command,
@@ -2691,6 +2756,35 @@ impl ZpadApp {
                 .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)));
         }
 
+        // 3.5 External Disk Change Notification Banner
+        if let Some(ext_idx) = self.external_change_tab.filter(|&i| i == focused_idx) {
+            let fname = self.tabs[ext_idx].title();
+            let notice_bar = container(
+                row![
+                    text(format!("'{fname}' was modified on disk outside Zpad."))
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.status_warning),
+                    space().width(Length::Fill),
+                    button(text("Reload from Disk").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([3, 10])
+                        .style(subtle_button_style(p, true))
+                        .on_press(Message::ReloadActiveTab),
+                    button(text("Ignore").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([3, 10])
+                        .style(subtle_button_style(p, false))
+                        .on_press(Message::IgnoreExternalChange),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 12])
+            .width(Length::Fill)
+            .style(chrome_bar_style(p));
+            main_col = main_col
+                .push(notice_bar)
+                .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)));
+        }
+
         // 4. Primary Workspace: Side-by-Side Diff OR Hex Viewer OR Split View OR Single EditorView
         let canvas_focused = self.editor_focused
             && self.open_menu.is_none()
@@ -2698,6 +2792,7 @@ impl ZpadApp {
             && !self.show_find
             && !self.show_goto
             && !self.show_settings
+            && !self.show_summary
             && self.confirm_close_tab.is_none();
         if let Some(ref cmp) = self.compare_view {
             main_col = main_col.push(self.build_compare_view(cmp, p));
@@ -2797,6 +2892,7 @@ impl ZpadApp {
             let lang_label = active_lang.label(active_doc.path());
             let bm_count = active_doc.bookmark_count();
 
+            let line_word = if total_lines == 1 { "line" } else { "lines" };
             let mut left_status = row![
                 text(format!(
                     "Ln {}, Col {}   Sel {}",
@@ -2805,7 +2901,7 @@ impl ZpadApp {
                 .font(Font::MONOSPACE)
                 .size(metrics::CAPTION_FONT_SIZE)
                 .color(p.text_secondary),
-                text(format!("{total_lines} lines · {byte_label}"))
+                text(format!("{total_lines} {line_word} · {byte_label}"))
                     .font(Font::MONOSPACE)
                     .size(metrics::CAPTION_FONT_SIZE)
                     .color(p.text_muted),
@@ -2892,13 +2988,21 @@ impl ZpadApp {
             }
 
             if let Some((ref msg, is_err)) = self.status_notice {
+                let fg = if is_err {
+                    p.status_error
+                } else {
+                    p.status_success
+                };
                 left_status = left_status.push(
-                    button(text(msg).size(metrics::CAPTION_FONT_SIZE).color(if is_err {
-                        p.status_error
-                    } else {
-                        p.status_success
-                    }))
-                    .padding([0, 4])
+                    button(
+                        row![
+                            text(msg).size(metrics::CAPTION_FONT_SIZE).color(fg),
+                            chrome_icon(ChromeIconKind::TabClose, fg, 11.0, 11.0),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([0, 5])
                     .style(ghost_button_style(p))
                     .on_press(Message::DismissNotice),
                 );
@@ -3007,25 +3111,31 @@ impl ZpadApp {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
             stack![framed_ui, resize_overlay, backdrop, centered].into()
+        } else if self.show_summary {
+            let backdrop = mouse_area(space().width(Length::Fill).height(Length::Fill))
+                .on_press(Message::CloseOverlays);
+            let card = mouse_area(self.build_summary_modal(p)).on_press(Message::Noop);
+            let centered = container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+            stack![framed_ui, resize_overlay, backdrop, centered].into()
         } else if let Some(menu_kind) = self.open_menu {
             let backdrop = mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseMenu);
             let popup = mouse_area(self.build_menu_popup(menu_kind, p)).on_press(Message::Noop);
             let positioned: Element<'_, Message> = match menu_kind {
                 MenuKind::Theme => column![
-                    space().height(metrics::TITLE_BAR_HEIGHT - 1.0),
-                    row![space().width(Length::Fill), popup, space().width(142.0)],
+                    space().height(Length::Fill),
+                    row![space().width(Length::Fill), popup, space().width(240.0)],
+                    space().height(metrics::STATUS_BAR_HEIGHT + 4.0),
                 ]
                 .into(),
                 MenuKind::Language => column![
                     space().height(Length::Fill),
-                    row![space().width(Length::Fill), popup, space().width(180.0)],
+                    row![space().width(Length::Fill), popup, space().width(160.0)],
                     space().height(metrics::STATUS_BAR_HEIGHT + 4.0),
-                ]
-                .into(),
-                MenuKind::Recent => column![
-                    space().height(metrics::TITLE_BAR_HEIGHT + 28.0),
-                    row![space().width(290.0), popup],
                 ]
                 .into(),
                 MenuKind::TabContext => column![
@@ -3290,18 +3400,16 @@ impl ZpadApp {
     fn build_menu_popup(&self, kind: MenuKind, p: ZpadPalette) -> Element<'_, Message> {
         let content: Element<'_, Message> = match kind {
             MenuKind::File => column![
-                menu_header("DOCUMENT", p),
                 menu_item("New Tab", "Ctrl+N", Message::NewTab, p),
                 menu_item("Open...", "Ctrl+O", Message::OpenFileDialog, p),
-                menu_item(
-                    format!("Recent Files ({})...", self.config.recent_files.len()),
-                    "",
-                    Message::ToggleMenu(MenuKind::Recent),
-                    p
+                menu_submenu_item(
+                    format!("Open Recent ({})", self.config.recent_files.len()),
+                    SubmenuKind::RecentFiles,
+                    self.open_submenu,
+                    p,
                 ),
                 menu_item("Reload from Disk", "Ctrl+R", Message::ReloadActiveTab, p),
                 menu_sep(p),
-                menu_header("SAVE", p),
                 menu_item("Save", "Ctrl+S", Message::SaveActiveTab, p),
                 menu_item("Save As...", "Ctrl+Alt+S", Message::SaveActiveTabAs, p),
                 menu_item("Save a Copy As...", "", Message::SaveCopyAs, p),
@@ -3313,15 +3421,14 @@ impl ZpadApp {
                     p
                 ),
                 menu_sep(p),
-                menu_header("TABS & APP", p),
                 menu_item(
                     "Close Tab",
                     "Ctrl+W",
                     Message::RequestCloseTab(self.focused_tab_idx()),
                     p
                 ),
-                menu_item("Close All but Active", "", Message::CloseOtherTabs, p),
-                menu_item("Close All", "", Message::CloseAllTabs, p),
+                menu_item("Close Other Tabs", "", Message::CloseOtherTabs, p),
+                menu_item("Close All Tabs", "", Message::CloseAllTabs, p),
                 menu_item(
                     "Reopen Closed Tab",
                     "Ctrl+Shift+T",
@@ -3329,13 +3436,11 @@ impl ZpadApp {
                     p
                 ),
                 menu_sep(p),
-                menu_item("Preferences...", "Ctrl+,", Message::TogglePreferences, p),
                 menu_item("Exit", "Alt+F4", Message::CloseWindow, p),
             ]
             .spacing(2)
             .into(),
             MenuKind::Edit => column![
-                menu_header("HISTORY & CLIPBOARD", p),
                 menu_item("Undo", "Ctrl+Z", Message::Editor(EditorEvent::Undo), p),
                 menu_item("Redo", "Ctrl+Y", Message::Editor(EditorEvent::Redo), p),
                 menu_sep(p),
@@ -3349,7 +3454,6 @@ impl ZpadApp {
                     p
                 ),
                 menu_sep(p),
-                menu_header("LINES & MULTI-CURSOR", p),
                 menu_item(
                     "Duplicate Line",
                     "Ctrl+D",
@@ -3388,7 +3492,289 @@ impl ZpadApp {
                 ),
                 menu_item("Insert Date / Time", "F5", Message::InsertDateTime, p),
                 menu_sep(p),
-                menu_header("CASE", p),
+                menu_submenu_item(
+                    "Convert Case",
+                    SubmenuKind::ConvertCase,
+                    self.open_submenu,
+                    p,
+                ),
+                menu_submenu_item(
+                    "Copy Path to Clipboard",
+                    SubmenuKind::CopyPath,
+                    self.open_submenu,
+                    p,
+                ),
+                menu_sep(p),
+                menu_item("Preferences...", "Ctrl+,", Message::TogglePreferences, p),
+            ]
+            .spacing(2)
+            .into(),
+            MenuKind::Search => column![
+                menu_item("Find...", "Ctrl+F", Message::OpenFindBar(false), p),
+                menu_item("Replace...", "Ctrl+H", Message::OpenFindBar(true), p),
+                menu_item(
+                    "Find in Files...",
+                    "Ctrl+Shift+F",
+                    Message::OpenFindInFilesBar,
+                    p
+                ),
+                menu_item("Find All in Open Tabs", "", Message::FindAllInOpenTabs, p),
+                menu_sep(p),
+                menu_item("Find Next", "F3", Message::FindNext, p),
+                menu_item("Find Previous", "Shift+F3", Message::FindPrev, p),
+                menu_item(
+                    "Find Word at Cursor",
+                    "Ctrl+F3",
+                    Message::VolatileFind(true),
+                    p
+                ),
+                menu_sep(p),
+                menu_item("Go to Line...", "Ctrl+G", Message::OpenGoToLine, p),
+                menu_item(
+                    "Go to Matching Brace",
+                    "Ctrl+B",
+                    Message::Editor(EditorEvent::GotoMatchingBrace),
+                    p
+                ),
+                menu_sep(p),
+                menu_submenu_item("Bookmarks", SubmenuKind::Bookmarks, self.open_submenu, p),
+            ]
+            .spacing(2)
+            .into(),
+            MenuKind::View => column![
+                menu_item_checkable(
+                    "Split View (Side-by-Side)",
+                    "F8",
+                    self.split_tab.is_some(),
+                    Message::ToggleSplitView,
+                    p,
+                ),
+                menu_item_checkable("Hex Viewer", "", self.hex_mode, Message::ToggleHexView, p,),
+                menu_submenu_item(
+                    "Syntax Language",
+                    SubmenuKind::SyntaxLanguage,
+                    self.open_submenu,
+                    p,
+                ),
+                menu_submenu_item("Color Theme", SubmenuKind::ColorTheme, self.open_submenu, p,),
+                menu_sep(p),
+                menu_item_checkable(
+                    "Show Whitespace",
+                    "Alt+Z",
+                    self.show_whitespace,
+                    Message::ToggleWhitespace,
+                    p,
+                ),
+                menu_item_checkable(
+                    "Show End of Line",
+                    "",
+                    self.show_eol,
+                    Message::ToggleEolSymbols,
+                    p,
+                ),
+                menu_item_checkable(
+                    "Always on Top",
+                    "",
+                    self.always_on_top,
+                    Message::ToggleAlwaysOnTop,
+                    p,
+                ),
+                menu_item_checkable(
+                    "Monitoring (Tail -f)",
+                    "",
+                    self.tail_monitoring,
+                    Message::ToggleTailMonitoring,
+                    p,
+                ),
+                menu_sep(p),
+                menu_item_checkable(
+                    "Full Screen",
+                    "F11",
+                    self.is_fullscreen,
+                    Message::ToggleFullscreen,
+                    p,
+                ),
+                menu_item_checkable(
+                    "Distraction-Free",
+                    "F12",
+                    self.distraction_free,
+                    Message::ToggleDistractionFree,
+                    p,
+                ),
+                menu_sep(p),
+                menu_item("Zoom In", "Ctrl++", Message::ZoomStep(1), p),
+                menu_item("Zoom Out", "Ctrl+-", Message::ZoomStep(-1), p),
+                menu_item("Restore Default Zoom", "Ctrl+0", Message::ZoomStep(0), p),
+                menu_sep(p),
+                menu_item("Document Summary...", "", Message::ShowSummary, p),
+            ]
+            .spacing(2)
+            .into(),
+            MenuKind::Tools => column![
+                menu_submenu_item("Sort Lines", SubmenuKind::SortLines, self.open_submenu, p),
+                menu_submenu_item(
+                    "Line & Whitespace Cleanup",
+                    SubmenuKind::LineCleanup,
+                    self.open_submenu,
+                    p,
+                ),
+                menu_sep(p),
+                menu_submenu_item(
+                    "Encode / Decode",
+                    SubmenuKind::EncodeDecode,
+                    self.open_submenu,
+                    p,
+                ),
+                menu_submenu_item(
+                    "Format (JSON / XML)",
+                    SubmenuKind::Format,
+                    self.open_submenu,
+                    p
+                ),
+                menu_submenu_item(
+                    "Hash Digests (Copy)",
+                    SubmenuKind::Hashes,
+                    self.open_submenu,
+                    p,
+                ),
+            ]
+            .spacing(2)
+            .into(),
+            MenuKind::Compare => {
+                let mut col = column![menu_item(
+                    "Compare with File on Disk...",
+                    "",
+                    Message::CompareWithDiskFile,
+                    p,
+                )]
+                .spacing(2);
+                if self.tabs.len() > 1 {
+                    col = col.push(menu_sep(p)).push(menu_header("OPEN TABS", p));
+                    for (idx, doc) in self.tabs.iter().enumerate() {
+                        if idx != self.active_tab {
+                            col = col.push(menu_item(
+                                format!("Diff with {}", doc.title()),
+                                "",
+                                Message::StartCompareWith(idx),
+                                p,
+                            ));
+                        }
+                    }
+                }
+                if self.compare_view.is_some() {
+                    col = col.push(menu_sep(p)).push(menu_item(
+                        "Close Compare View",
+                        "",
+                        Message::CloseCompare,
+                        p,
+                    ));
+                }
+                col.into()
+            }
+            MenuKind::Theme => self.build_submenu_content(SubmenuKind::ColorTheme, p),
+            MenuKind::Language => self.build_submenu_content(SubmenuKind::SyntaxLanguage, p),
+            MenuKind::TabContext => {
+                let idx = self
+                    .context_tab
+                    .unwrap_or(self.active_tab)
+                    .min(self.tabs.len() - 1);
+                let mut col = column![
+                    menu_item("Close Tab", "Ctrl+W", Message::RequestCloseTab(idx), p),
+                    menu_item("Close Others", "", Message::CloseOtherTabs, p),
+                    menu_item(
+                        "Close Tabs to the Right",
+                        "",
+                        Message::CloseTabsToRight(idx),
+                        p
+                    ),
+                    menu_item(
+                        "Close Tabs to the Left",
+                        "",
+                        Message::CloseTabsToLeft(idx),
+                        p
+                    ),
+                    menu_sep(p),
+                    menu_item("Open in Split Pane", "F8", Message::MoveTabToSplit(idx), p),
+                ]
+                .spacing(2);
+                if self.tabs[idx].path().is_some() {
+                    col = col
+                        .push(menu_sep(p))
+                        .push(menu_item(
+                            "Copy Full File Path",
+                            "",
+                            Message::CopyPathInfo(0),
+                            p,
+                        ))
+                        .push(menu_item(
+                            "Open Containing Folder",
+                            "",
+                            Message::OpenContainingFolder,
+                            p,
+                        ));
+                }
+                col.into()
+            }
+        };
+
+        let main_card = container(scrollable(content))
+            .padding(6)
+            .width(Length::Fixed(260.0))
+            .max_height(560.0)
+            .style(menu_popup_style(p));
+
+        if let Some(sub) = self.open_submenu {
+            let sub_card = container(scrollable(self.build_submenu_content(sub, p)))
+                .padding(6)
+                .width(Length::Fixed(255.0))
+                .max_height(520.0)
+                .style(menu_popup_style(p));
+            row![main_card, sub_card]
+                .spacing(4)
+                .align_y(Alignment::Start)
+                .into()
+        } else {
+            main_card.into()
+        }
+    }
+
+    fn build_submenu_content(&self, sub: SubmenuKind, p: ZpadPalette) -> Element<'_, Message> {
+        match sub {
+            SubmenuKind::RecentFiles => {
+                let mut col = column![menu_header("RECENT FILES", p)].spacing(2);
+                if self.config.recent_files.is_empty() {
+                    col = col.push(
+                        container(
+                            text("No recent files yet")
+                                .size(metrics::CAPTION_FONT_SIZE)
+                                .color(p.text_muted),
+                        )
+                        .padding([6, 10]),
+                    );
+                } else {
+                    for path in &self.config.recent_files {
+                        let fname = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        col = col.push(menu_item(
+                            fname,
+                            "",
+                            Message::OpenRecentPath(path.clone()),
+                            p,
+                        ));
+                    }
+                    col = col.push(menu_sep(p)).push(menu_item(
+                        "Clear Recent Files",
+                        "",
+                        Message::ClearRecentFiles,
+                        p,
+                    ));
+                }
+                col.into()
+            }
+            SubmenuKind::ConvertCase => column![
+                menu_header("CONVERT CASE", p),
                 menu_item(
                     "UPPERCASE",
                     "",
@@ -3419,40 +3805,19 @@ impl ZpadApp {
                     Message::ApplyTransform(TransformKind::CaseInvert),
                     p
                 ),
-                menu_sep(p),
+            ]
+            .spacing(2)
+            .into(),
+            SubmenuKind::CopyPath => column![
+                menu_header("COPY PATH", p),
                 menu_item("Copy Full File Path", "", Message::CopyPathInfo(0), p),
                 menu_item("Copy File Name", "", Message::CopyPathInfo(1), p),
                 menu_item("Copy Directory Path", "", Message::CopyPathInfo(2), p),
             ]
             .spacing(2)
             .into(),
-            MenuKind::Search => column![
-                menu_item("Find...", "Ctrl+F", Message::OpenFindBar(false), p),
-                menu_item("Replace...", "Ctrl+H", Message::OpenFindBar(true), p),
-                menu_item(
-                    "Find in Files...",
-                    "Ctrl+Shift+F",
-                    Message::OpenFindInFilesBar,
-                    p
-                ),
-                menu_item("Find All in Open Tabs", "", Message::FindAllInOpenTabs, p),
-                menu_item("Find Next", "F3", Message::FindNext, p),
-                menu_item("Find Previous", "Shift+F3", Message::FindPrev, p),
-                menu_item(
-                    "Volatile Find Next",
-                    "Ctrl+F3",
-                    Message::VolatileFind(true),
-                    p
-                ),
-                menu_sep(p),
-                menu_item("Go to Line...", "Ctrl+G", Message::OpenGoToLine, p),
-                menu_item(
-                    "Go to Matching Brace",
-                    "Ctrl+B",
-                    Message::Editor(EditorEvent::GotoMatchingBrace),
-                    p
-                ),
-                menu_sep(p),
+            SubmenuKind::Bookmarks => column![
+                menu_header("BOOKMARKS", p),
                 menu_item("Toggle Bookmark", "Ctrl+F2", Message::ToggleBookmark, p),
                 menu_item("Next Bookmark", "F2", Message::JumpBookmark(true), p),
                 menu_item(
@@ -3461,7 +3826,7 @@ impl ZpadApp {
                     Message::JumpBookmark(false),
                     p
                 ),
-                menu_item("Inverse Bookmarks", "", Message::InverseBookmarks, p),
+                menu_sep(p),
                 menu_item("Copy Bookmarked Lines", "", Message::CopyBookmarkedLines, p),
                 menu_item("Cut Bookmarked Lines", "", Message::CutBookmarkedLines, p),
                 menu_item(
@@ -3476,322 +3841,13 @@ impl ZpadApp {
                     Message::KeepOnlyBookmarkedLines,
                     p
                 ),
+                menu_item("Inverse Bookmarks", "", Message::InverseBookmarks, p),
                 menu_item("Clear All Bookmarks", "", Message::ClearBookmarks, p),
             ]
             .spacing(2)
             .into(),
-            MenuKind::View => column![
-                menu_header("APPEARANCE & SETTINGS", p),
-                menu_item("Preferences...", "Ctrl+,", Message::TogglePreferences, p),
-                menu_item("Cycle Color Theme", "", Message::ToggleTheme, p),
-                menu_item(
-                    "Color Themes...",
-                    "",
-                    Message::ToggleMenu(MenuKind::Theme),
-                    p
-                ),
-                menu_sep(p),
-                menu_header("WINDOW & LAYOUT", p),
-                menu_item_checkable(
-                    "Always on Top",
-                    "",
-                    self.always_on_top,
-                    Message::ToggleAlwaysOnTop,
-                    p,
-                ),
-                menu_item_checkable(
-                    "Full Screen",
-                    "F11",
-                    self.is_fullscreen,
-                    Message::ToggleFullscreen,
-                    p,
-                ),
-                menu_item_checkable(
-                    "Distraction-Free",
-                    "F12",
-                    self.distraction_free,
-                    Message::ToggleDistractionFree,
-                    p,
-                ),
-                menu_item_checkable(
-                    "Monitoring (Tail -f)",
-                    "",
-                    self.tail_monitoring,
-                    Message::ToggleTailMonitoring,
-                    p,
-                ),
-                menu_sep(p),
-                menu_item_checkable(
-                    "Show Whitespace",
-                    "Alt+Z",
-                    self.show_whitespace,
-                    Message::ToggleWhitespace,
-                    p,
-                ),
-                menu_item_checkable(
-                    "Show End of Line",
-                    "",
-                    self.show_eol,
-                    Message::ToggleEolSymbols,
-                    p,
-                ),
-                menu_item("Cycle Syntax Language", "", Message::CycleLanguage, p),
-                menu_item("Document Summary...", "", Message::ShowSummary, p),
-                menu_item_checkable(
-                    "Split View (Side-by-Side)",
-                    "F8",
-                    self.split_tab.is_some(),
-                    Message::ToggleSplitView,
-                    p,
-                ),
-                menu_item_checkable(
-                    "Hex Viewer Mode",
-                    "",
-                    self.hex_mode,
-                    Message::ToggleHexView,
-                    p,
-                ),
-                menu_item(
-                    "Command Palette...",
-                    "Ctrl+Shift+P",
-                    Message::OpenCommandPalette,
-                    p
-                ),
-                menu_sep(p),
-                menu_item("Zoom In", "Ctrl++", Message::ZoomStep(1), p),
-                menu_item("Zoom Out", "Ctrl+-", Message::ZoomStep(-1), p),
-                menu_item("Restore Default Zoom", "Ctrl+0", Message::ZoomStep(0), p),
-            ]
-            .spacing(2)
-            .into(),
-            MenuKind::Tools => column![
-                menu_header("SORT & ORDER", p),
-                menu_item(
-                    "Sort Lines (A–Z)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortLexAsc),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (Z–A)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortLexDesc),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (Case-Insensitive)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortCaseInsensitive),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (Numeric Asc)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortNumericAsc),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (Numeric Desc)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortNumericDesc),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (By Length)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortLengthAsc),
-                    p
-                ),
-                menu_item(
-                    "Sort Lines (Natural Asc)",
-                    "",
-                    Message::ApplyTransform(TransformKind::SortNaturalAsc),
-                    p
-                ),
-                menu_item(
-                    "Shuffle / Randomize Lines",
-                    "",
-                    Message::ApplyTransform(TransformKind::ShuffleLines),
-                    p
-                ),
-                menu_item(
-                    "Reverse Lines",
-                    "",
-                    Message::ApplyTransform(TransformKind::ReverseLines),
-                    p
-                ),
-                menu_sep(p),
-                menu_header("CLEANUP & WHITESPACE", p),
-                menu_item(
-                    "Deduplicate Lines",
-                    "",
-                    Message::ApplyTransform(TransformKind::DedupLines),
-                    p
-                ),
-                menu_item(
-                    "Remove Consecutive Duplicates",
-                    "",
-                    Message::ApplyTransform(TransformKind::DedupConsecutive),
-                    p
-                ),
-                menu_item(
-                    "Trim Whitespace",
-                    "",
-                    Message::ApplyTransform(TransformKind::TrimLines),
-                    p
-                ),
-                menu_item(
-                    "Remove Empty Lines",
-                    "",
-                    Message::ApplyTransform(TransformKind::RemoveEmptyLines),
-                    p
-                ),
-                menu_item(
-                    "EOL to Space",
-                    "",
-                    Message::ApplyTransform(TransformKind::EolToSpace),
-                    p
-                ),
-                menu_item(
-                    "Tabs to Spaces",
-                    "",
-                    Message::ApplyTransform(TransformKind::TabsToSpaces),
-                    p
-                ),
-                menu_item(
-                    "Leading Spaces to Tabs",
-                    "",
-                    Message::ApplyTransform(TransformKind::SpacesToTabs),
-                    p
-                ),
-                menu_sep(p),
-                menu_header("ENCODE / DECODE", p),
-                menu_item(
-                    "Base64 Encode",
-                    "",
-                    Message::ApplyTransform(TransformKind::Base64Encode),
-                    p
-                ),
-                menu_item(
-                    "Base64 Decode",
-                    "",
-                    Message::ApplyTransform(TransformKind::Base64Decode),
-                    p
-                ),
-                menu_item(
-                    "URL Encode",
-                    "",
-                    Message::ApplyTransform(TransformKind::UrlEncode),
-                    p
-                ),
-                menu_item(
-                    "URL Decode",
-                    "",
-                    Message::ApplyTransform(TransformKind::UrlDecode),
-                    p
-                ),
-                menu_item(
-                    "ASCII → Hex",
-                    "",
-                    Message::ApplyTransform(TransformKind::AsciiToHex),
-                    p
-                ),
-                menu_item(
-                    "Hex → ASCII",
-                    "",
-                    Message::ApplyTransform(TransformKind::HexToAscii),
-                    p
-                ),
-                menu_sep(p),
-                menu_header("FORMAT", p),
-                menu_item(
-                    "JSON Pretty-Print",
-                    "",
-                    Message::ApplyTransform(TransformKind::JsonPretty),
-                    p
-                ),
-                menu_item(
-                    "JSON Minify",
-                    "",
-                    Message::ApplyTransform(TransformKind::JsonMinify),
-                    p
-                ),
-                menu_item(
-                    "XML Pretty-Print",
-                    "",
-                    Message::ApplyTransform(TransformKind::XmlPretty),
-                    p
-                ),
-                menu_item(
-                    "XML Minify",
-                    "",
-                    Message::ApplyTransform(TransformKind::XmlMinify),
-                    p
-                ),
-                menu_sep(p),
-                menu_header("HASH DIGESTS (COPIES)", p),
-                menu_item(
-                    "Hash: MD5 (Copy)",
-                    "",
-                    Message::ApplyTransform(TransformKind::HashMd5),
-                    p
-                ),
-                menu_item(
-                    "Hash: SHA-1 (Copy)",
-                    "",
-                    Message::ApplyTransform(TransformKind::HashSha1),
-                    p
-                ),
-                menu_item(
-                    "Hash: SHA-256 (Copy)",
-                    "",
-                    Message::ApplyTransform(TransformKind::HashSha256),
-                    p
-                ),
-                menu_item(
-                    "Hash: SHA-512 (Copy)",
-                    "",
-                    Message::ApplyTransform(TransformKind::HashSha512),
-                    p
-                ),
-            ]
-            .spacing(2)
-            .into(),
-            MenuKind::Compare => {
-                let mut col = column![].spacing(2);
-                if self.tabs.len() < 2 {
-                    col = col.push(
-                        container(
-                            text("Open at least 2 tabs to compare")
-                                .size(metrics::CAPTION_FONT_SIZE)
-                                .color(p.text_muted),
-                        )
-                        .padding([6, 10]),
-                    );
-                } else {
-                    for (idx, doc) in self.tabs.iter().enumerate() {
-                        if idx != self.active_tab {
-                            col = col.push(menu_item(
-                                format!("Compare with {}", doc.title()),
-                                "",
-                                Message::StartCompareWith(idx),
-                                p,
-                            ));
-                        }
-                    }
-                    if self.compare_view.is_some() {
-                        col = col.push(menu_sep(p)).push(menu_item(
-                            "Close Compare View",
-                            "",
-                            Message::CloseCompare,
-                            p,
-                        ));
-                    }
-                }
-                col.into()
-            }
-            MenuKind::Theme => {
-                let mut col = column![].spacing(2);
+            SubmenuKind::ColorTheme => {
+                let mut col = column![menu_header("COLOR THEME", p)].spacing(2);
                 for theme in self.theme_registry.all() {
                     let is_active = theme.id == self.active_theme_id;
                     let check_slot: Element<'_, Message> = if is_active {
@@ -3832,7 +3888,7 @@ impl ZpadApp {
                 }
                 col = col.push(menu_sep(p)).push(
                     container(
-                        text("Drop *.json themes in Zpad/themes/")
+                        text("Custom: Zpad/themes/*.json")
                             .size(metrics::CAPTION_FONT_SIZE)
                             .color(p.text_muted),
                     )
@@ -3840,40 +3896,7 @@ impl ZpadApp {
                 );
                 col.into()
             }
-            MenuKind::Recent => {
-                let mut col = column![menu_header("RECENT FILES", p)].spacing(2);
-                if self.config.recent_files.is_empty() {
-                    col = col.push(
-                        container(
-                            text("No recent files yet")
-                                .size(metrics::CAPTION_FONT_SIZE)
-                                .color(p.text_muted),
-                        )
-                        .padding([6, 10]),
-                    );
-                } else {
-                    for path in &self.config.recent_files {
-                        let fname = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        col = col.push(menu_item(
-                            fname,
-                            "",
-                            Message::OpenRecentPath(path.clone()),
-                            p,
-                        ));
-                    }
-                    col = col.push(menu_sep(p)).push(menu_item(
-                        "Clear Recent Files",
-                        "",
-                        Message::ClearRecentFiles,
-                        p,
-                    ));
-                }
-                col.into()
-            }
-            MenuKind::Language => {
+            SubmenuKind::SyntaxLanguage => {
                 let cur_idx = self.focused_tab_idx();
                 let cur_lang = &self.tab_languages[cur_idx];
                 let mut col = column![
@@ -3930,57 +3953,217 @@ impl ZpadApp {
                 }
                 col.into()
             }
-            MenuKind::TabContext => {
-                let idx = self
-                    .context_tab
-                    .unwrap_or(self.active_tab)
-                    .min(self.tabs.len() - 1);
-                let mut col = column![
-                    menu_header("TAB ACTIONS", p),
-                    menu_item("Close Tab", "Ctrl+W", Message::RequestCloseTab(idx), p),
-                    menu_item("Close Others", "", Message::CloseOtherTabs, p),
-                    menu_item(
-                        "Close Tabs to the Right",
-                        "",
-                        Message::CloseTabsToRight(idx),
-                        p
-                    ),
-                    menu_item(
-                        "Close Tabs to the Left",
-                        "",
-                        Message::CloseTabsToLeft(idx),
-                        p
-                    ),
-                    menu_sep(p),
-                    menu_item("Open in Split Pane", "F8", Message::MoveTabToSplit(idx), p),
-                ]
-                .spacing(2);
-                if self.tabs[idx].path().is_some() {
-                    col = col
-                        .push(menu_sep(p))
-                        .push(menu_item(
-                            "Copy Full File Path",
-                            "",
-                            Message::CopyPathInfo(0),
-                            p,
-                        ))
-                        .push(menu_item(
-                            "Open Containing Folder",
-                            "",
-                            Message::OpenContainingFolder,
-                            p,
-                        ));
-                }
-                col.into()
-            }
-        };
-
-        container(scrollable(content))
-            .padding(6)
-            .width(Length::Fixed(275.0))
-            .max_height(560.0)
-            .style(menu_popup_style(p))
-            .into()
+            SubmenuKind::SortLines => column![
+                menu_header("SORT & ORDER", p),
+                menu_item(
+                    "Sort A–Z",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortLexAsc),
+                    p
+                ),
+                menu_item(
+                    "Sort Z–A",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortLexDesc),
+                    p
+                ),
+                menu_item(
+                    "Sort Case-Insensitive",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortCaseInsensitive),
+                    p
+                ),
+                menu_item(
+                    "Sort Natural (1, 2, 10)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortNaturalAsc),
+                    p
+                ),
+                menu_item(
+                    "Sort Numeric Asc",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortNumericAsc),
+                    p
+                ),
+                menu_item(
+                    "Sort Numeric Desc",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortNumericDesc),
+                    p
+                ),
+                menu_item(
+                    "Sort by Line Length",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortLengthAsc),
+                    p
+                ),
+                menu_sep(p),
+                menu_item(
+                    "Reverse Line Order",
+                    "",
+                    Message::ApplyTransform(TransformKind::ReverseLines),
+                    p
+                ),
+                menu_item(
+                    "Shuffle / Randomize Lines",
+                    "",
+                    Message::ApplyTransform(TransformKind::ShuffleLines),
+                    p
+                ),
+            ]
+            .spacing(2)
+            .into(),
+            SubmenuKind::LineCleanup => column![
+                menu_header("CLEANUP & WHITESPACE", p),
+                menu_item(
+                    "Trim Line Whitespace",
+                    "",
+                    Message::ApplyTransform(TransformKind::TrimLines),
+                    p
+                ),
+                menu_item(
+                    "Remove Empty Lines",
+                    "",
+                    Message::ApplyTransform(TransformKind::RemoveEmptyLines),
+                    p
+                ),
+                menu_item(
+                    "Deduplicate Lines",
+                    "",
+                    Message::ApplyTransform(TransformKind::DedupLines),
+                    p
+                ),
+                menu_item(
+                    "Remove Consecutive Duplicates",
+                    "",
+                    Message::ApplyTransform(TransformKind::DedupConsecutive),
+                    p
+                ),
+                menu_sep(p),
+                menu_item(
+                    "Join Lines (EOL → Space)",
+                    "",
+                    Message::ApplyTransform(TransformKind::EolToSpace),
+                    p
+                ),
+                menu_item(
+                    "Tabs → Spaces",
+                    "",
+                    Message::ApplyTransform(TransformKind::TabsToSpaces),
+                    p
+                ),
+                menu_item(
+                    "Leading Spaces → Tabs",
+                    "",
+                    Message::ApplyTransform(TransformKind::SpacesToTabs),
+                    p
+                ),
+            ]
+            .spacing(2)
+            .into(),
+            SubmenuKind::EncodeDecode => column![
+                menu_header("ENCODE / DECODE", p),
+                menu_item(
+                    "Base64 Encode",
+                    "",
+                    Message::ApplyTransform(TransformKind::Base64Encode),
+                    p
+                ),
+                menu_item(
+                    "Base64 Decode",
+                    "",
+                    Message::ApplyTransform(TransformKind::Base64Decode),
+                    p
+                ),
+                menu_sep(p),
+                menu_item(
+                    "URL Encode",
+                    "",
+                    Message::ApplyTransform(TransformKind::UrlEncode),
+                    p
+                ),
+                menu_item(
+                    "URL Decode",
+                    "",
+                    Message::ApplyTransform(TransformKind::UrlDecode),
+                    p
+                ),
+                menu_sep(p),
+                menu_item(
+                    "ASCII → Hex",
+                    "",
+                    Message::ApplyTransform(TransformKind::AsciiToHex),
+                    p
+                ),
+                menu_item(
+                    "Hex → ASCII",
+                    "",
+                    Message::ApplyTransform(TransformKind::HexToAscii),
+                    p
+                ),
+            ]
+            .spacing(2)
+            .into(),
+            SubmenuKind::Format => column![
+                menu_header("FORMAT", p),
+                menu_item(
+                    "JSON Pretty-Print",
+                    "",
+                    Message::ApplyTransform(TransformKind::JsonPretty),
+                    p
+                ),
+                menu_item(
+                    "JSON Minify",
+                    "",
+                    Message::ApplyTransform(TransformKind::JsonMinify),
+                    p
+                ),
+                menu_sep(p),
+                menu_item(
+                    "XML Pretty-Print",
+                    "",
+                    Message::ApplyTransform(TransformKind::XmlPretty),
+                    p
+                ),
+                menu_item(
+                    "XML Minify",
+                    "",
+                    Message::ApplyTransform(TransformKind::XmlMinify),
+                    p
+                ),
+            ]
+            .spacing(2)
+            .into(),
+            SubmenuKind::Hashes => column![
+                menu_header("COPY DIGEST TO CLIPBOARD", p),
+                menu_item(
+                    "MD5",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashMd5),
+                    p
+                ),
+                menu_item(
+                    "SHA-1",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha1),
+                    p
+                ),
+                menu_item(
+                    "SHA-256",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha256),
+                    p
+                ),
+                menu_item(
+                    "SHA-512",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha512),
+                    p
+                ),
+            ]
+            .spacing(2)
+            .into(),
+        }
     }
 
     fn create_new_tab(&mut self) {
@@ -4567,6 +4750,85 @@ impl ZpadApp {
         .into()
     }
 
+    fn build_summary_modal<'a>(&'a self, p: ZpadPalette) -> Element<'a, Message> {
+        let doc = &self.tabs[self.focused_tab_idx()];
+        let stats = summarize_text(&doc.text());
+        let path_str = doc
+            .path()
+            .map(|pt| pt.display().to_string())
+            .unwrap_or_else(|| "Unsaved Scratchpad".to_owned());
+        let summary_copy = format!(
+            "File: {}\nPath: {}\nLines: {}\nWords: {}\nCharacters: {}\nNon-space characters: {}\nSize: {} ({} bytes)\nEncoding: {}\nLine Ending: {}",
+            doc.title(),
+            path_str,
+            stats.lines,
+            stats.words,
+            stats.chars,
+            stats.chars_no_spaces,
+            format_bytes(stats.bytes),
+            stats.bytes,
+            doc.encoding().label(),
+            doc.line_ending().label(),
+        );
+
+        container(
+            column![
+                row![
+                    text(format!("Document Summary — {}", doc.title()))
+                        .size(metrics::UI_FONT_SIZE + 2.0)
+                        .color(p.text_primary),
+                    space().width(Length::Fill),
+                    button(chrome_icon(
+                        ChromeIconKind::TabClose,
+                        p.text_secondary,
+                        14.0,
+                        14.0
+                    ))
+                    .padding([4, 6])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::CloseOverlays),
+                ]
+                .align_y(Alignment::Center),
+                container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+                summary_row("Lines", stats.lines.to_string(), p),
+                summary_row("Words", stats.words.to_string(), p),
+                summary_row("Characters", stats.chars.to_string(), p),
+                summary_row(
+                    "Characters (excluding whitespace)",
+                    stats.chars_no_spaces.to_string(),
+                    p,
+                ),
+                summary_row(
+                    "File Size",
+                    format!("{} ({} bytes)", format_bytes(stats.bytes), stats.bytes),
+                    p,
+                ),
+                summary_row("Encoding", doc.encoding().label().to_owned(), p),
+                summary_row("Line Ending", doc.line_ending().label().to_owned(), p),
+                summary_row("Path", path_str, p),
+                container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+                row![
+                    space().width(Length::Fill),
+                    button(text("Copy Summary").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([5, 12])
+                        .style(subtle_button_style(p, false))
+                        .on_press(Message::CopySummary(summary_copy)),
+                    button(text("Close").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([5, 14])
+                        .style(subtle_button_style(p, true))
+                        .on_press(Message::CloseOverlays),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fixed(440.0))
+        .style(menu_popup_style(p))
+        .into()
+    }
+
     fn apply_transform(&mut self, kind: TransformKind) -> Task<Message> {
         let idx = self.focused_tab_idx();
         let doc = &mut self.tabs[idx];
@@ -4778,6 +5040,54 @@ fn menu_item_checkable<'a>(
     .width(Length::Fill)
     .style(menu_item_style(p))
     .on_press(msg)
+    .into()
+}
+
+fn menu_submenu_item<'a>(
+    label: impl Into<String>,
+    sub: SubmenuKind,
+    active: Option<SubmenuKind>,
+    p: ZpadPalette,
+) -> Element<'a, Message> {
+    let is_open = active == Some(sub);
+    let btn = button(
+        row![
+            text(label.into()).size(metrics::UI_FONT_SIZE),
+            space().width(Length::Fill),
+            chrome_icon(
+                ChromeIconKind::ChevronRight,
+                if is_open {
+                    p.accent_primary
+                } else {
+                    p.text_muted
+                },
+                12.0,
+                12.0,
+            ),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .width(Length::Fill)
+    .style(palette_row_style(p, is_open))
+    .on_press(Message::OpenSubmenu(Some(sub)));
+    mouse_area(btn)
+        .on_enter(Message::OpenSubmenu(Some(sub)))
+        .into()
+}
+
+fn summary_row<'a>(label: &'a str, value: String, p: ZpadPalette) -> Element<'a, Message> {
+    row![
+        text(label)
+            .size(metrics::UI_FONT_SIZE)
+            .color(p.text_secondary),
+        space().width(Length::Fill),
+        text(value)
+            .font(Font::MONOSPACE)
+            .size(metrics::UI_FONT_SIZE)
+            .color(p.text_primary),
+    ]
+    .align_y(Alignment::Center)
     .into()
 }
 

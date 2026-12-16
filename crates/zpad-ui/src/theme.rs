@@ -431,15 +431,6 @@ impl ThemeRegistry {
         };
         self.get(legacy_id)
     }
-
-    pub fn next_theme_id(&self, current_id: &str) -> String {
-        let pos = self
-            .themes
-            .iter()
-            .position(|t| t.id == current_id)
-            .unwrap_or(0);
-        self.themes[(pos + 1) % self.themes.len()].id.clone()
-    }
 }
 
 fn resolve_custom_theme(path: &Path, spec: ZpadThemeFile) -> Option<ZpadTheme> {

@@ -265,4 +265,17 @@ mod tests {
         assert!(doc.redo());
         assert_eq!(doc.text(), "var=1\nvar=2\nvar=3\n");
     }
+
+    #[test]
+    fn detects_external_disk_changes() {
+        let p = std::env::temp_dir().join(format!("zpad-watch-{}.txt", std::process::id()));
+        std::fs::write(&p, b"initial").unwrap();
+        let mut doc = Document::load_from_path("w1", &p).unwrap();
+        assert!(!doc.has_changed_on_disk());
+        std::fs::write(&p, b"modified externally").unwrap();
+        assert!(doc.has_changed_on_disk());
+        doc.acknowledge_disk_state();
+        assert!(!doc.has_changed_on_disk());
+        let _ = std::fs::remove_file(&p);
+    }
 }

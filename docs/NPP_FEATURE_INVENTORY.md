@@ -24,7 +24,7 @@
 - [x] **Portable Mode** (`zpad.portable` / `portable.txt` next to `zpad.exe`)
 - [x] **Recent Files History** (`File -> Recent Files`, persisted in `config.json`)
 - [ ] **Rename / Move File on Disk** & **Move to Recycle Bin**
-- [ ] **External File Change Watcher** (non-modal prompt when an open disk file changes externally)
+- [x] **External File Change Watcher** (detects external disk mtime/size changes on focus with non-modal `[Reload from Disk]` / `[Ignore]` banner)
 - [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
 - [~] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`; `--wait` modal block pending)
 - [ ] **Print / Export HTML-RTF**

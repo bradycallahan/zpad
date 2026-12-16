@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -43,6 +44,7 @@ pub struct Document {
     preferred_col: Option<usize>,
     bookmarks: BTreeSet<usize>,
     revision: u64,
+    disk_stamp: Option<(u64, SystemTime)>,
     history: History,
 }
 
@@ -63,6 +65,7 @@ impl Document {
             preferred_col: None,
             bookmarks: BTreeSet::new(),
             revision: 0,
+            disk_stamp: None,
             history: History::new(),
         }
     }
@@ -90,6 +93,7 @@ impl Document {
             preferred_col: None,
             bookmarks: BTreeSet::new(),
             revision: 0,
+            disk_stamp: None,
             history: History::new(),
         }
     }
@@ -125,12 +129,9 @@ impl Document {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".to_owned());
-        Ok(Self::from_bytes(
-            id,
-            title,
-            Some(path_ref.to_path_buf()),
-            &bytes,
-        ))
+        let mut doc = Self::from_bytes(id, title, Some(path_ref.to_path_buf()), &bytes);
+        doc.disk_stamp = read_disk_stamp(path_ref);
+        Ok(doc)
     }
 
     /// Serialize the document bytes using its active encoding and line-ending style.
@@ -148,6 +149,7 @@ impl Document {
             self.title = name.to_string_lossy().into_owned();
         }
         self.had_lossy_bytes = false;
+        self.disk_stamp = read_disk_stamp(path_ref);
         self.history.mark_saved();
         Ok(())
     }
@@ -194,6 +196,19 @@ impl Document {
 
     pub fn mark_saved(&mut self) {
         self.history.mark_saved();
+    }
+
+    /// Return `true` if the backing file on disk changed outside this document.
+    pub fn has_changed_on_disk(&self) -> bool {
+        let (Some(path), Some(expected)) = (self.path.as_deref(), self.disk_stamp) else {
+            return false;
+        };
+        read_disk_stamp(path).is_some_and(|cur| cur != expected)
+    }
+
+    /// Record the current on-disk `(len, mtime)` as acknowledged so stale alerts stop firing.
+    pub fn acknowledge_disk_state(&mut self) {
+        self.disk_stamp = self.path.as_deref().and_then(read_disk_stamp);
     }
 
     pub fn byte_len(&self) -> usize {
@@ -286,6 +301,7 @@ impl Document {
         self.preferred_col = None;
         self.bookmarks.clear();
         self.history.clear();
+        self.disk_stamp = read_disk_stamp(path);
         self.revision += 1;
         Ok(true)
     }
@@ -1634,4 +1650,10 @@ impl Document {
 
 const fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn read_disk_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
 }
