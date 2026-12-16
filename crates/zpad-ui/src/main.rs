@@ -3110,7 +3110,12 @@ impl ZpadApp {
                     .into();
 
                 tab_strip = tab_strip.push(cell_interactive);
-                if !is_active {
+                if is_active {
+                    tab_strip = tab_strip.push(
+                        container(space().width(1.0).height(metrics::TAB_BAR_HEIGHT))
+                            .style(divider_style(p)),
+                    );
+                } else {
                     tab_strip = tab_strip.push(column![
                         container(space().width(1.0).height(metrics::TAB_BAR_HEIGHT - 1.0))
                             .style(chrome_bar_style(p)),
