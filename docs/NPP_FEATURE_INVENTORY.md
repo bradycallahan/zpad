@@ -91,7 +91,7 @@
 
 ## 6. View, Display & Inspection
 
-- [x] **Themes**: *Zpad Slate* (Dark) & *Zpad Paper* (Light)
+- [x] **Themes & Custom Theme Registry**: Built-in *Zpad Slate*, *Zpad Paper*, *Solarized Dark/Light*, *Zpad Mocha*, *Nord Frost* + user `themes/*.json` schema (`ThemeRegistry`) paired with `syntect` schemes
 - [x] **Zoom In / Out / Reset** (`Ctrl++`, `Ctrl+-`, `Ctrl+0` / `Ctrl+/`, `Ctrl+Wheel`)
 - [x] **Show Whitespace** (`·` / `→`) & **Show End of Line** (`CRLF` / `LF` markers) (`Alt+Z`)
 - [x] **Document Summary** (`Words`, `Characters`, `Non-space chars`, `Lines`, `Bytes`)

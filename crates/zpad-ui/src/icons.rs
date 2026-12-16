@@ -1,22 +1,69 @@
-//! Crisp pixel-aligned vector chrome icons with zero extra dependencies.
+//! Crisp pixel-aligned vector & SDF chrome icons with process-wide handle caching.
 //!
-//! Draws `Minimize`, `Maximize`, and `Plus` via exact `Quad` primitives, and
-//! anti-aliased diagonal `Close` / `TabClose` marks via pure-Rust SDF RGBA icons.
+//! Rectangular primitives (`Minimize`, `Maximize`, `Restore`, `Plus`, `SplitPane`, `Hex`)
+//! draw directly as exact `Quad` geometry, while diagonal/curved symbols (`Close`,
+//! `TabClose`, `Check`, `Search`, `ChevronUp`, `ChevronDown`, `Palette`, `Bookmark`,
+//! `Command`, `Compare`) rasterize via anti-aliased SDFs once per `(kind, color, size)`.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse;
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::{Tree, Widget};
+use iced::border::Radius;
 use iced::widget::image;
 use iced::{Background, Border, Color, Element, Length, Point, Rectangle, Size, Theme};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ChromeIconKind {
-    Minimize,
-    Maximize,
-    Close,
-    TabClose,
-    Plus,
+    Minimize = 0,
+    Maximize = 1,
+    Restore = 2,
+    Close = 3,
+    TabClose = 4,
+    Plus = 5,
+    Check = 6,
+    Search = 7,
+    ChevronUp = 8,
+    ChevronDown = 9,
+    SplitPane = 10,
+    Palette = 11,
+    Bookmark = 12,
+    Command = 13,
+    Compare = 14,
+    Hex = 15,
+}
+
+type IconCacheMap = HashMap<(u8, u32, u32), image::Handle>;
+
+static ICON_CACHE: OnceLock<Mutex<IconCacheMap>> = OnceLock::new();
+
+fn pack_rgba(color: Color) -> u32 {
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+fn cached_sdf_handle(kind: ChromeIconKind, px: u32, color: Color) -> image::Handle {
+    let key = (kind as u8, pack_rgba(color), px);
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(existing) = guard.get(&key)
+    {
+        return existing.clone();
+    }
+    let handle = rasterize_sdf_icon(kind, px, color);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, handle.clone());
+    }
+    handle
 }
 
 struct QuadIcon {
@@ -85,7 +132,42 @@ where
                         border: Border {
                             color: self.color,
                             width: 1.25,
-                            ..Border::default()
+                            radius: Radius::from(1.0),
+                        },
+                        ..Quad::default()
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                );
+            }
+            ChromeIconKind::Restore => {
+                // Back square offset top-right
+                let rx = (cx - 2.5).round();
+                let ry = (cy - 4.5).round();
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(Point::new(rx, ry), Size::new(7.0, 1.2)),
+                        ..Quad::default()
+                    },
+                    bg,
+                );
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(Point::new(rx + 5.8, ry), Size::new(1.2, 7.0)),
+                        ..Quad::default()
+                    },
+                    bg,
+                );
+                // Front outlined window
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new((cx - 4.5).round(), (cy - 2.5).round()),
+                            Size::new(7.0, 7.0),
+                        ),
+                        border: Border {
+                            color: self.color,
+                            width: 1.2,
+                            radius: Radius::from(1.0),
                         },
                         ..Quad::default()
                     },
@@ -114,7 +196,54 @@ where
                     bg,
                 );
             }
-            ChromeIconKind::Close | ChromeIconKind::TabClose => {}
+            ChromeIconKind::SplitPane => {
+                let left = (cx - 6.0).round();
+                let top = (cy - 5.0).round();
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(Point::new(left, top), Size::new(12.0, 10.0)),
+                        border: Border {
+                            color: self.color,
+                            width: 1.25,
+                            radius: Radius::from(1.5),
+                        },
+                        ..Quad::default()
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                );
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::new(
+                            Point::new((cx - 0.6).round(), top + 1.0),
+                            Size::new(1.25, 8.0),
+                        ),
+                        ..Quad::default()
+                    },
+                    bg,
+                );
+            }
+            ChromeIconKind::Hex => {
+                let gap = 4.0;
+                for dy in [-gap * 0.5 - 1.5, gap * 0.5 - 0.5] {
+                    for dx in [-gap * 0.5 - 1.5, gap * 0.5 - 0.5] {
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new((cx + dx).round(), (cy + dy).round()),
+                                    Size::new(3.0, 3.0),
+                                ),
+                                border: Border {
+                                    radius: Radius::from(0.75),
+                                    ..Border::default()
+                                },
+                                ..Quad::default()
+                            },
+                            bg,
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -126,37 +255,32 @@ pub fn chrome_icon<'a, Message: 'a>(
     height: f32,
 ) -> Element<'a, Message> {
     match kind {
-        ChromeIconKind::Close | ChromeIconKind::TabClose => {
-            let stroke = if matches!(kind, ChromeIconKind::Close) {
-                1.35
-            } else {
-                1.2
-            };
-            let arm = if matches!(kind, ChromeIconKind::Close) {
-                0.35
-            } else {
-                0.28
-            };
-            let handle = render_cross_handle(24, color, stroke, arm);
-            image(handle)
-                .width(Length::Fixed(width))
-                .height(Length::Fixed(height))
-                .into()
-        }
-        _ => Element::new(QuadIcon {
+        ChromeIconKind::Minimize
+        | ChromeIconKind::Maximize
+        | ChromeIconKind::Restore
+        | ChromeIconKind::Plus
+        | ChromeIconKind::SplitPane
+        | ChromeIconKind::Hex => Element::new(QuadIcon {
             kind,
             color,
             width,
             height,
         }),
+        _ => {
+            let px = (width.max(height).round() as u32 * 2).max(24);
+            let handle = cached_sdf_handle(kind, px, color);
+            image(handle)
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(height))
+                .into()
+        }
     }
 }
 
-fn render_cross_handle(px: u32, color: Color, stroke_px: f32, arm_ratio: f32) -> image::Handle {
+fn rasterize_sdf_icon(kind: ChromeIconKind, px: u32, color: Color) -> image::Handle {
     let mut rgba = vec![0u8; (px * px * 4) as usize];
-    let half = px as f32 * 0.5;
-    let arm = px as f32 * arm_ratio;
-    let half_stroke = stroke_px;
+    let s = px as f32;
+    let half = s * 0.5;
     let r = (color.r * 255.0).round() as u8;
     let g = (color.g * 255.0).round() as u8;
     let b = (color.b * 255.0).round() as u8;
@@ -165,9 +289,101 @@ fn render_cross_handle(px: u32, color: Color, stroke_px: f32, arm_ratio: f32) ->
         for x in 0..px {
             let fx = x as f32 + 0.5;
             let fy = y as f32 + 0.5;
-            let d1 = sd_seg(fx, fy, half - arm, half - arm, half + arm, half + arm) - half_stroke;
-            let d2 = sd_seg(fx, fy, half + arm, half - arm, half - arm, half + arm) - half_stroke;
-            let d = d1.min(d2);
+            let d = match kind {
+                ChromeIconKind::Close => {
+                    let arm = s * 0.35;
+                    let sw = (s / 24.0) * 1.35;
+                    let d1 = sd_seg(fx, fy, half - arm, half - arm, half + arm, half + arm) - sw;
+                    let d2 = sd_seg(fx, fy, half + arm, half - arm, half - arm, half + arm) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::TabClose => {
+                    let arm = s * 0.28;
+                    let sw = (s / 24.0) * 1.2;
+                    let d1 = sd_seg(fx, fy, half - arm, half - arm, half + arm, half + arm) - sw;
+                    let d2 = sd_seg(fx, fy, half + arm, half - arm, half - arm, half + arm) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::Check => {
+                    let sw = (s / 24.0) * 1.35;
+                    let d1 = sd_seg(fx, fy, s * 0.22, s * 0.53, s * 0.42, s * 0.72) - sw;
+                    let d2 = sd_seg(fx, fy, s * 0.42, s * 0.72, s * 0.80, s * 0.28) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::Search => {
+                    let sw = (s / 24.0) * 1.25;
+                    let cx = s * 0.43;
+                    let cy = s * 0.43;
+                    let radius = s * 0.24;
+                    let ring = (((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - radius).abs() - sw;
+                    let handle = sd_seg(fx, fy, s * 0.60, s * 0.60, s * 0.83, s * 0.83) - sw;
+                    ring.min(handle)
+                }
+                ChromeIconKind::ChevronUp => {
+                    let sw = (s / 24.0) * 1.3;
+                    let d1 = sd_seg(fx, fy, s * 0.25, s * 0.63, half, s * 0.35) - sw;
+                    let d2 = sd_seg(fx, fy, half, s * 0.35, s * 0.75, s * 0.63) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::ChevronDown => {
+                    let sw = (s / 24.0) * 1.3;
+                    let d1 = sd_seg(fx, fy, s * 0.25, s * 0.37, half, s * 0.65) - sw;
+                    let d2 = sd_seg(fx, fy, half, s * 0.65, s * 0.75, s * 0.37) - sw;
+                    d1.min(d2)
+                }
+                ChromeIconKind::Palette => {
+                    let sw = (s / 24.0) * 1.15;
+                    // Sleek 4-point swatch diamond + center dot
+                    let d1 = sd_seg(fx, fy, half, s * 0.16, s * 0.84, half) - sw;
+                    let d2 = sd_seg(fx, fy, s * 0.84, half, half, s * 0.84) - sw;
+                    let d3 = sd_seg(fx, fy, half, s * 0.84, s * 0.16, half) - sw;
+                    let d4 = sd_seg(fx, fy, s * 0.16, half, half, s * 0.16) - sw;
+                    let dot = ((fx - half).powi(2) + (fy - half).powi(2)).sqrt() - s * 0.11;
+                    d1.min(d2).min(d3).min(d4).min(dot)
+                }
+                ChromeIconKind::Bookmark => {
+                    // Clean bookmark outline ribbon
+                    let sw = (s / 24.0) * 1.15;
+                    let left = s * 0.28;
+                    let right = s * 0.72;
+                    let top = s * 0.17;
+                    let bot = s * 0.83;
+                    let notch = s * 0.64;
+                    let t = sd_seg(fx, fy, left, top, right, top) - sw;
+                    let l = sd_seg(fx, fy, left, top, left, bot) - sw;
+                    let r_edge = sd_seg(fx, fy, right, top, right, bot) - sw;
+                    let bl = sd_seg(fx, fy, left, bot, half, notch) - sw;
+                    let br = sd_seg(fx, fy, half, notch, right, bot) - sw;
+                    t.min(l).min(r_edge).min(bl).min(br)
+                }
+                ChromeIconKind::Command => {
+                    // Terminal/command prompt `>_`
+                    let sw = (s / 24.0) * 1.2;
+                    let c1 = sd_seg(fx, fy, s * 0.20, s * 0.28, s * 0.44, s * 0.48) - sw;
+                    let c2 = sd_seg(fx, fy, s * 0.44, s * 0.48, s * 0.20, s * 0.68) - sw;
+                    let bar = sd_seg(fx, fy, s * 0.50, s * 0.72, s * 0.82, s * 0.72) - sw;
+                    c1.min(c2).min(bar)
+                }
+                ChromeIconKind::Compare => {
+                    // Opposing horizontal diff arrows
+                    let sw = (s / 24.0) * 1.15;
+                    let y1 = s * 0.34;
+                    let y2 = s * 0.66;
+                    let top_shaft = sd_seg(fx, fy, s * 0.20, y1, s * 0.78, y1) - sw;
+                    let top_a1 = sd_seg(fx, fy, s * 0.62, y1 - s * 0.14, s * 0.80, y1) - sw;
+                    let top_a2 = sd_seg(fx, fy, s * 0.62, y1 + s * 0.14, s * 0.80, y1) - sw;
+                    let bot_shaft = sd_seg(fx, fy, s * 0.22, y2, s * 0.80, y2) - sw;
+                    let bot_a1 = sd_seg(fx, fy, s * 0.38, y2 - s * 0.14, s * 0.20, y2) - sw;
+                    let bot_a2 = sd_seg(fx, fy, s * 0.38, y2 + s * 0.14, s * 0.20, y2) - sw;
+                    top_shaft
+                        .min(top_a1)
+                        .min(top_a2)
+                        .min(bot_shaft)
+                        .min(bot_a1)
+                        .min(bot_a2)
+                }
+                _ => 10.0,
+            };
             let cov = (0.5 - d / 1.1).clamp(0.0, 1.0);
             let alpha = (cov * color.a * 255.0).round() as u8;
             let idx = ((y * px + x) * 4) as usize;

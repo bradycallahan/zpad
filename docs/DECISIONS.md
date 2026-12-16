@@ -39,3 +39,10 @@ Record every major stack, dependency, and design choice here so agents understan
   - Store additional carets/selections inside `zpad_core::Document` with reverse-order atomic edits (`apply_multi_edits`) so multi-cursor typing, backspace, deletion, and rectangular `Alt+Drag` block edits undo/redo in a single history step.
   - Keep `HexView` virtualized directly over a cached `&[u8]` slice (`16` bytes/row) alongside `Split View` dual `EditorView` instances driven by `focused_tab_idx()`.
 - **Rationale**: Zero idle CPU for background IPC, strict undo/redo consistency across multi-cursor edits inside headless `zpad-core`, and instant rendering on multi-megabyte documents without allocating per-line/per-row widget trees.
+
+## ADR-007: Extensible Data-Driven Theme Engine (`ThemeRegistry` + `ZpadThemeFile`)
+- **Status**: Accepted
+- **Decision**:
+  - Replace hardcoded `SlateDark`/`PaperLight` branching in `zpad-ui` and `zpad-highlight` with `ZpadPalette` + `ThemeRegistry` (6 built-in themes + automatic `themes/*.json` partial-override loading via `serde_json`), pairing each UI theme directly with its named `syntect` theme string (`syntax_theme`) and contrast foreground (`accent_fg`).
+  - Persist `theme_id` alongside legacy `ThemeMode` polarity in `zpad-session::SessionManifest` for backward-compatible session upgrades.
+- **Rationale**: Allows unlimited built-in presets and user-contributed `.json` themes without rewriting views, widgets, or contrast assumptions later.

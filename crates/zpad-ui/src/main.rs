@@ -19,10 +19,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::{
-    ZpadPalette, accent_rule_style, canvas_surface_style, chrome_bar_style, diff_row_style,
-    divider_style, ghost_button_style, input_style, menu_item_style, menu_popup_style,
-    menu_trigger_style, metrics, palette_row_style, subtle_button_style, tab_button_style,
-    window_control_style, window_frame_style,
+    ThemeRegistry, ZpadPalette, ZpadTheme, accent_rule_style, canvas_surface_style,
+    chrome_bar_style, diff_row_style, divider_style, ghost_button_style, input_style,
+    menu_item_style, menu_popup_style, menu_trigger_style, metrics, muted_rule_style,
+    palette_row_style, subtle_button_style, swatch_style, tab_button_style, window_control_style,
+    window_frame_style,
 };
 use zpad_core::search::{SearchOptions, find_in_files, find_next, find_prev, word_at_byte};
 use zpad_core::transforms::{
@@ -34,7 +35,7 @@ use zpad_core::transforms::{
 };
 use zpad_core::{DiffReport, DiffTag, Document, LineEnding, SearchMatch, TextEncoding, diff_texts};
 use zpad_highlight::{HighlightCache, SyntaxLanguage};
-use zpad_session::{SessionStore, ThemeMode};
+use zpad_session::SessionStore;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/zpad-64.png");
 const TITLE_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/icons/zpad-32.png");
@@ -81,6 +82,7 @@ enum MenuKind {
     View,
     Tools,
     Compare,
+    Theme,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +183,7 @@ enum Message {
     OpenContainingFolder,
     CopyPathInfo(u8),
     ToggleTheme,
+    SetTheme(String),
     ToggleWhitespace,
     ToggleEolSymbols,
     ToggleAlwaysOnTop,
@@ -270,6 +273,7 @@ enum PaletteAction {
     ToggleTail,
     ShowSummary,
     ToggleTheme,
+    SetTheme(String),
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -300,13 +304,15 @@ struct CompareState {
 
 struct ZpadApp {
     window_id: Option<window::Id>,
+    is_maximized: bool,
     last_title_click: Option<Instant>,
     tabs: Vec<Document>,
     tab_languages: Vec<SyntaxLanguage>,
     closed_tabs: Vec<ClosedTabSnapshot>,
     active_tab: usize,
     next_untitled_num: usize,
-    theme_mode: ThemeMode,
+    theme_registry: ThemeRegistry,
+    active_theme_id: String,
     font_size: f32,
     show_whitespace: bool,
     show_eol: bool,
@@ -353,16 +359,21 @@ struct ZpadApp {
 impl ZpadApp {
     fn boot() -> (Self, Task<Message>) {
         let session = SessionStore::new(SessionStore::default_root()).ok();
+        let themes_dir = session.as_ref().map(SessionStore::themes_dir);
+        let theme_registry = ThemeRegistry::load(themes_dir.as_deref());
         let mut tabs = Vec::new();
         let mut active_tab = 0usize;
         let mut next_untitled_num = 1usize;
-        let mut theme_mode = ThemeMode::SlateDark;
+        let mut active_theme_id = "slate-dark".to_owned();
         let mut notice = None;
 
         if let Some(ref store) = session
             && let Ok(Some((manifest, restored_docs))) = store.load_workspace()
         {
-            theme_mode = manifest.theme;
+            active_theme_id = theme_registry
+                .resolve_initial(manifest.theme_id.as_deref(), manifest.theme)
+                .id
+                .clone();
             next_untitled_num = manifest.next_untitled_num.max(1);
             active_tab = manifest.active_tab;
             tabs = restored_docs;
@@ -409,13 +420,15 @@ impl ZpadApp {
 
         let app = Self {
             window_id: None,
+            is_maximized: false,
             last_title_click: None,
             tabs,
             tab_languages,
             closed_tabs: Vec::new(),
             active_tab,
             next_untitled_num,
-            theme_mode,
+            theme_registry,
+            active_theme_id,
             font_size: metrics::DEFAULT_EDITOR_FONT_SIZE,
             show_whitespace: false,
             show_eol: false,
@@ -469,8 +482,13 @@ impl ZpadApp {
         format!("{}{}{} — Zpad", doc.title(), dirty, tail)
     }
 
+    fn active_theme(&self) -> &ZpadTheme {
+        self.theme_registry.get(&self.active_theme_id)
+    }
+
     fn theme(&self) -> Theme {
-        ZpadPalette::for_mode(self.theme_mode).iced_theme(self.theme_mode)
+        let t = self.active_theme();
+        t.palette.iced_theme(&t.name)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -506,6 +524,7 @@ impl ZpadApp {
                 if let Some(id) = self.window_id {
                     if is_double {
                         self.last_title_click = None;
+                        self.is_maximized = !self.is_maximized;
                         return window::toggle_maximize(id);
                     }
                     return window::drag(id);
@@ -523,6 +542,7 @@ impl ZpadApp {
             }
             Message::ToggleMaximizeWindow => {
                 if let Some(id) = self.window_id {
+                    self.is_maximized = !self.is_maximized;
                     return window::toggle_maximize(id);
                 }
             }
@@ -794,11 +814,18 @@ impl ZpadApp {
             }
             Message::ToggleTheme => {
                 self.open_menu = None;
-                self.theme_mode = match self.theme_mode {
-                    ThemeMode::SlateDark => ThemeMode::PaperLight,
-                    ThemeMode::PaperLight => ThemeMode::SlateDark,
-                };
+                self.active_theme_id = self.theme_registry.next_theme_id(&self.active_theme_id);
+                let name = self.active_theme().name.clone();
                 self.persist_session();
+                self.status_notice = Some((format!("Theme: {name}"), false));
+            }
+            Message::SetTheme(theme_id) => {
+                self.open_menu = None;
+                let resolved = self.theme_registry.get(&theme_id).id.clone();
+                self.active_theme_id = resolved;
+                let name = self.active_theme().name.clone();
+                self.persist_session();
+                self.status_notice = Some((format!("Theme: {name}"), false));
             }
             Message::ToggleWhitespace => {
                 self.open_menu = None;
@@ -1406,6 +1433,7 @@ impl ZpadApp {
             PaletteAction::ToggleTail => self.update(Message::ToggleTailMonitoring),
             PaletteAction::ShowSummary => self.update(Message::ShowSummary),
             PaletteAction::ToggleTheme => self.update(Message::ToggleTheme),
+            PaletteAction::SetTheme(id) => self.update(Message::SetTheme(id)),
             PaletteAction::ZoomIn => self.update(Message::ZoomStep(1)),
             PaletteAction::ZoomOut => self.update(Message::ZoomStep(-1)),
             PaletteAction::ZoomReset => self.update(Message::ZoomStep(0)),
@@ -1767,6 +1795,19 @@ impl ZpadApp {
             }
         }
 
+        for t in self.theme_registry.all() {
+            let tag = if t.id == self.active_theme_id {
+                " [Active]"
+            } else {
+                ""
+            };
+            cmds.push(cmd(
+                format!("Theme: {}{tag}", t.name),
+                "",
+                PaletteAction::SetTheme(t.id.clone()),
+            ));
+        }
+
         let q = self.palette_query.trim().to_lowercase();
         if q.is_empty() {
             return cmds;
@@ -1965,8 +2006,9 @@ impl ZpadApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let p = ZpadPalette::for_mode(self.theme_mode);
-        let dark_mode = self.theme_mode == ThemeMode::SlateDark;
+        let active_theme = self.active_theme();
+        let p = active_theme.palette;
+        let syntax_theme = active_theme.syntax_theme.as_str();
         let focused_idx = self.focused_tab_idx();
         let active_doc = &self.tabs[focused_idx];
         let active_lang = &self.tab_languages[focused_idx];
@@ -1999,6 +2041,84 @@ impl ZpadApp {
             )
             .on_press(Message::TitleBarPressed);
 
+            let max_restore_icon = if self.is_maximized {
+                ChromeIconKind::Restore
+            } else {
+                ChromeIconKind::Maximize
+            };
+
+            let title_quick_actions = row![
+                button(
+                    container(chrome_icon(
+                        ChromeIconKind::SplitPane,
+                        if self.split_tab.is_some() {
+                            p.accent_primary
+                        } else {
+                            p.text_secondary
+                        },
+                        13.0,
+                        13.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .style(menu_trigger_style(p, self.split_tab.is_some()))
+                .on_press(Message::ToggleSplitView),
+                button(
+                    container(chrome_icon(
+                        ChromeIconKind::Palette,
+                        if self.open_menu == Some(MenuKind::Theme) {
+                            p.accent_primary
+                        } else {
+                            p.text_secondary
+                        },
+                        13.0,
+                        13.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .style(menu_trigger_style(
+                    p,
+                    self.open_menu == Some(MenuKind::Theme)
+                ))
+                .on_press(Message::ToggleMenu(MenuKind::Theme)),
+                button(
+                    container(chrome_icon(
+                        ChromeIconKind::Command,
+                        if self.show_palette {
+                            p.accent_primary
+                        } else {
+                            p.text_secondary
+                        },
+                        13.0,
+                        13.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(26.0))
+                .style(menu_trigger_style(p, self.show_palette))
+                .on_press(Message::OpenCommandPalette),
+            ]
+            .spacing(2)
+            .padding(Padding::from([0, 6]))
+            .align_y(Alignment::Center);
+
             let window_controls = row![
                 button(
                     container(chrome_icon(
@@ -2018,16 +2138,11 @@ impl ZpadApp {
                 .style(window_control_style(p, false))
                 .on_press(Message::MinimizeWindow),
                 button(
-                    container(chrome_icon(
-                        ChromeIconKind::Maximize,
-                        p.text_secondary,
-                        12.0,
-                        12.0,
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
+                    container(chrome_icon(max_restore_icon, p.text_secondary, 12.0, 12.0,))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
                 )
                 .padding(0)
                 .width(Length::Fixed(46.0))
@@ -2066,6 +2181,7 @@ impl ZpadApp {
                     .padding(Padding::from([0, 10]))
                     .align_y(Alignment::Center),
                     drag_title,
+                    title_quick_actions,
                     window_controls,
                 ]
                 .align_y(Alignment::Center),
@@ -2078,6 +2194,7 @@ impl ZpadApp {
             let mut tab_strip = row![].spacing(0).align_y(Alignment::End);
             for (idx, doc) in self.tabs.iter().enumerate() {
                 let is_active = idx == self.active_tab;
+                let is_split_secondary = !is_active && self.split_tab == Some(idx);
 
                 let dirty_dot: Element<'_, Message> = if doc.is_dirty() {
                     container(container(space().width(6.0).height(6.0)).style(move |_| {
@@ -2130,7 +2247,7 @@ impl ZpadApp {
                     .align_y(Alignment::Center),
                 )
                 .padding([0, 10])
-                .height(Length::Fixed(if is_active {
+                .height(Length::Fixed(if is_active || is_split_secondary {
                     metrics::TAB_BAR_HEIGHT - 2.0
                 } else {
                     metrics::TAB_BAR_HEIGHT - 1.0
@@ -2142,6 +2259,13 @@ impl ZpadApp {
                     column![
                         container(space().width(Length::Fill).height(2.0))
                             .style(accent_rule_style(p)),
+                        tab_btn,
+                    ]
+                    .into()
+                } else if is_split_secondary {
+                    column![
+                        container(space().width(Length::Fill).height(2.0))
+                            .style(muted_rule_style(p)),
                         tab_btn,
                     ]
                     .into()
@@ -2222,6 +2346,7 @@ impl ZpadApp {
             };
 
             let find_row = row![
+                chrome_icon(ChromeIconKind::Search, p.text_muted, 14.0, 14.0),
                 text_input("Find...", &self.find_query)
                     .id(self.find_input_id.clone())
                     .on_input(Message::FindQueryChanged)
@@ -2246,14 +2371,28 @@ impl ZpadApp {
                     .padding([4, 8])
                     .style(subtle_button_style(p, self.search_opts.whole_word))
                     .on_press(Message::ToggleWholeWord),
-                button(text("Prev").size(metrics::CAPTION_FONT_SIZE))
-                    .padding([4, 8])
-                    .style(subtle_button_style(p, false))
-                    .on_press(Message::FindPrev),
-                button(text("Next").size(metrics::CAPTION_FONT_SIZE))
-                    .padding([4, 8])
-                    .style(subtle_button_style(p, false))
-                    .on_press(Message::FindNext),
+                button(
+                    row![
+                        chrome_icon(ChromeIconKind::ChevronUp, p.text_primary, 12.0, 12.0),
+                        text("Prev").size(metrics::CAPTION_FONT_SIZE),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(subtle_button_style(p, false))
+                .on_press(Message::FindPrev),
+                button(
+                    row![
+                        chrome_icon(ChromeIconKind::ChevronDown, p.text_primary, 12.0, 12.0),
+                        text("Next").size(metrics::CAPTION_FONT_SIZE),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(subtle_button_style(p, false))
+                .on_press(Message::FindNext),
                 button(text("All Tabs").size(metrics::CAPTION_FONT_SIZE))
                     .padding([4, 9])
                     .style(subtle_button_style(p, false))
@@ -2437,7 +2576,7 @@ impl ZpadApp {
                 primary_doc,
                 primary_lang,
                 canvas_focused && !self.secondary_focused,
-                dark_mode,
+                syntax_theme,
                 p,
             );
             let secondary_pane = self.build_split_pane(
@@ -2445,7 +2584,7 @@ impl ZpadApp {
                 sec_doc,
                 sec_lang,
                 canvas_focused && self.secondary_focused,
-                dark_mode,
+                syntax_theme,
                 p,
             );
 
@@ -2462,7 +2601,7 @@ impl ZpadApp {
             let editor_widget: Element<'_, Message> = EditorView::new(
                 active_doc,
                 p,
-                dark_mode,
+                syntax_theme,
                 self.font_size,
                 canvas_focused,
                 self.show_whitespace,
@@ -2513,10 +2652,15 @@ impl ZpadApp {
 
             if bm_count > 0 {
                 left_status = left_status.push(
-                    text(format!("Bookmarks: {bm_count}"))
-                        .font(Font::MONOSPACE)
-                        .size(metrics::CAPTION_FONT_SIZE)
-                        .color(p.accent_primary),
+                    row![
+                        chrome_icon(ChromeIconKind::Bookmark, p.accent_primary, 12.0, 12.0),
+                        text(format!("Bookmarks: {bm_count}"))
+                            .font(Font::MONOSPACE)
+                            .size(metrics::CAPTION_FONT_SIZE)
+                            .color(p.accent_primary),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
                 );
             }
 
@@ -2529,13 +2673,37 @@ impl ZpadApp {
                 );
             }
 
+            if self.split_tab.is_some() {
+                left_status = left_status.push(
+                    button(
+                        row![
+                            chrome_icon(ChromeIconKind::SplitPane, p.accent_primary, 12.0, 12.0),
+                            text("Split")
+                                .font(Font::MONOSPACE)
+                                .size(metrics::CAPTION_FONT_SIZE)
+                                .color(p.accent_primary),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([0, 4])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::ToggleSplitView),
+                );
+            }
+
             if self.hex_mode {
                 left_status = left_status.push(
                     button(
-                        text("HEX")
-                            .font(Font::MONOSPACE)
-                            .size(metrics::CAPTION_FONT_SIZE)
-                            .color(p.accent_primary),
+                        row![
+                            chrome_icon(ChromeIconKind::Hex, p.accent_primary, 12.0, 12.0),
+                            text("HEX")
+                                .font(Font::MONOSPACE)
+                                .size(metrics::CAPTION_FONT_SIZE)
+                                .color(p.accent_primary),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
                     )
                     .padding([0, 4])
                     .style(ghost_button_style(p))
@@ -2574,6 +2742,17 @@ impl ZpadApp {
             }
 
             let right_status = row![
+                button(
+                    row![
+                        chrome_icon(ChromeIconKind::Palette, p.text_secondary, 11.0, 11.0),
+                        text(active_theme.name.as_str()).size(metrics::CAPTION_FONT_SIZE),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([1, 6])
+                .style(ghost_button_style(p))
+                .on_press(Message::ToggleMenu(MenuKind::Theme)),
                 button(text(lang_label).size(metrics::CAPTION_FONT_SIZE))
                     .padding([1, 6])
                     .style(ghost_button_style(p))
@@ -2645,21 +2824,29 @@ impl ZpadApp {
         ];
 
         if let Some(menu_kind) = self.open_menu {
-            let left_offset = match menu_kind {
-                MenuKind::File => 34.0,
-                MenuKind::Edit => 72.0,
-                MenuKind::Search => 112.0,
-                MenuKind::View => 170.0,
-                MenuKind::Tools => 214.0,
-                MenuKind::Compare => 262.0,
-            };
             let backdrop = mouse_area(space().width(Length::Fill).height(Length::Fill))
                 .on_press(Message::CloseMenu);
             let popup = mouse_area(self.build_menu_popup(menu_kind, p)).on_press(Message::Noop);
-            let positioned = column![
-                space().height(metrics::TITLE_BAR_HEIGHT - 1.0),
-                row![space().width(left_offset), popup],
-            ];
+            let positioned = if menu_kind == MenuKind::Theme {
+                column![
+                    space().height(metrics::TITLE_BAR_HEIGHT - 1.0),
+                    row![space().width(Length::Fill), popup, space().width(142.0)],
+                ]
+            } else {
+                let left_offset = match menu_kind {
+                    MenuKind::File => 34.0,
+                    MenuKind::Edit => 72.0,
+                    MenuKind::Search => 112.0,
+                    MenuKind::View => 170.0,
+                    MenuKind::Tools => 214.0,
+                    MenuKind::Compare => 262.0,
+                    MenuKind::Theme => 0.0,
+                };
+                column![
+                    space().height(metrics::TITLE_BAR_HEIGHT - 1.0),
+                    row![space().width(left_offset), popup],
+                ]
+            };
             stack![framed_ui, resize_overlay, backdrop, positioned].into()
         } else if self.show_palette {
             let backdrop = mouse_area(space().width(Length::Fill).height(Length::Fill))
@@ -2751,12 +2938,13 @@ impl ZpadApp {
     ) -> Element<'a, Message> {
         let header = container(
             row![
-                text(format!(
-                    "Compare:  {}   ↔   {}",
-                    cmp.left_title, cmp.right_title
-                ))
-                .size(metrics::UI_FONT_SIZE)
-                .color(p.text_primary),
+                text(format!("Compare:  {}", cmp.left_title))
+                    .size(metrics::UI_FONT_SIZE)
+                    .color(p.text_primary),
+                chrome_icon(ChromeIconKind::Compare, p.accent_primary, 14.0, 14.0),
+                text(cmp.right_title.as_str())
+                    .size(metrics::UI_FONT_SIZE)
+                    .color(p.text_primary),
                 text(format!(
                     "+{} / -{}",
                     cmp.report.inserted_lines, cmp.report.deleted_lines
@@ -3068,95 +3256,70 @@ impl ZpadApp {
             .spacing(2)
             .into(),
             MenuKind::View => column![
+                menu_item("Cycle Color Theme", "", Message::ToggleTheme, p),
                 menu_item(
-                    match self.theme_mode {
-                        ThemeMode::SlateDark => "Switch to Zpad Paper (Light)",
-                        ThemeMode::PaperLight => "Switch to Zpad Slate (Dark)",
-                    },
+                    "Color Themes...",
                     "",
-                    Message::ToggleTheme,
-                    p,
+                    Message::ToggleMenu(MenuKind::Theme),
+                    p
                 ),
-                menu_item(
-                    if self.always_on_top {
-                        "✓ Always on Top"
-                    } else {
-                        "Always on Top"
-                    },
+                menu_sep(p),
+                menu_item_checkable(
+                    "Always on Top",
                     "",
+                    self.always_on_top,
                     Message::ToggleAlwaysOnTop,
                     p,
                 ),
-                menu_item(
-                    if self.is_fullscreen {
-                        "✓ Full Screen"
-                    } else {
-                        "Full Screen"
-                    },
+                menu_item_checkable(
+                    "Full Screen",
                     "F11",
+                    self.is_fullscreen,
                     Message::ToggleFullscreen,
                     p,
                 ),
-                menu_item(
-                    if self.distraction_free {
-                        "✓ Distraction-Free"
-                    } else {
-                        "Distraction-Free"
-                    },
+                menu_item_checkable(
+                    "Distraction-Free",
                     "F12",
+                    self.distraction_free,
                     Message::ToggleDistractionFree,
                     p,
                 ),
-                menu_item(
-                    if self.tail_monitoring {
-                        "✓ Monitoring (Tail -f)"
-                    } else {
-                        "Monitoring (Tail -f)"
-                    },
+                menu_item_checkable(
+                    "Monitoring (Tail -f)",
                     "",
+                    self.tail_monitoring,
                     Message::ToggleTailMonitoring,
                     p,
                 ),
                 menu_sep(p),
-                menu_item(
-                    if self.show_whitespace {
-                        "✓ Show Whitespace"
-                    } else {
-                        "Show Whitespace"
-                    },
+                menu_item_checkable(
+                    "Show Whitespace",
                     "Alt+Z",
+                    self.show_whitespace,
                     Message::ToggleWhitespace,
                     p,
                 ),
-                menu_item(
-                    if self.show_eol {
-                        "✓ Show End of Line"
-                    } else {
-                        "Show End of Line"
-                    },
+                menu_item_checkable(
+                    "Show End of Line",
                     "",
+                    self.show_eol,
                     Message::ToggleEolSymbols,
                     p,
                 ),
                 menu_item("Cycle Syntax Language", "", Message::CycleLanguage, p),
                 menu_item("Document Summary...", "", Message::ShowSummary, p),
-                menu_item(
-                    if self.split_tab.is_some() {
-                        "✓ Split View (Side-by-Side)"
-                    } else {
-                        "Split View (Side-by-Side)"
-                    },
+                menu_item_checkable(
+                    "Split View (Side-by-Side)",
                     "F8",
+                    self.split_tab.is_some(),
                     Message::ToggleSplitView,
                     p,
                 ),
-                menu_item(
-                    if self.hex_mode {
-                        "✓ Hex Viewer Mode"
-                    } else {
-                        "Hex Viewer Mode"
-                    },
+                menu_item_checkable(
+                    "Hex Viewer Mode",
                     "",
+                    self.hex_mode,
                     Message::ToggleHexView,
                     p,
                 ),
@@ -3392,6 +3555,56 @@ impl ZpadApp {
                         ));
                     }
                 }
+                col.into()
+            }
+            MenuKind::Theme => {
+                let mut col = column![].spacing(2);
+                for theme in self.theme_registry.all() {
+                    let is_active = theme.id == self.active_theme_id;
+                    let check_slot: Element<'_, Message> = if is_active {
+                        chrome_icon(ChromeIconKind::Check, p.accent_primary, 13.0, 13.0)
+                    } else {
+                        space().width(13.0).height(13.0).into()
+                    };
+                    let tp = theme.palette;
+                    let swatch_pair = row![
+                        container(space().width(10.0).height(10.0))
+                            .style(swatch_style(tp.bg_canvas, tp.border_subtle)),
+                        container(space().width(10.0).height(10.0))
+                            .style(swatch_style(tp.accent_primary, tp.border_subtle)),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center);
+                    let suffix = if theme.is_custom { "custom" } else { "" };
+
+                    col = col.push(
+                        button(
+                            row![
+                                check_slot,
+                                swatch_pair,
+                                text(theme.name.as_str()).size(metrics::UI_FONT_SIZE),
+                                space().width(Length::Fill),
+                                text(suffix)
+                                    .size(metrics::CAPTION_FONT_SIZE)
+                                    .color(p.text_muted),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([5, 10])
+                        .width(Length::Fill)
+                        .style(menu_item_style(p))
+                        .on_press(Message::SetTheme(theme.id.clone())),
+                    );
+                }
+                col = col.push(menu_sep(p)).push(
+                    container(
+                        text("Drop *.json themes in Zpad/themes/")
+                            .size(metrics::CAPTION_FONT_SIZE)
+                            .color(p.text_muted),
+                    )
+                    .padding([4, 10]),
+                );
                 col.into()
             }
         };
@@ -3707,7 +3920,7 @@ impl ZpadApp {
         doc: &'a Document,
         lang: &'a SyntaxLanguage,
         focused: bool,
-        dark_mode: bool,
+        syntax_theme: &'a str,
         p: ZpadPalette,
     ) -> Element<'a, Message> {
         let top_rule: Element<'a, Message> = if focused {
@@ -3752,7 +3965,7 @@ impl ZpadApp {
         let editor: Element<'a, Message> = EditorView::new(
             doc,
             p,
-            dark_mode,
+            syntax_theme,
             self.font_size,
             focused,
             self.show_whitespace,
@@ -3851,11 +4064,13 @@ impl ZpadApp {
         let Some(ref store) = self.session else {
             return;
         };
-        let _ = store.save_workspace(
+        let t = self.active_theme();
+        let _ = store.save_workspace_with_theme(
             &self.tabs,
             self.active_tab,
             self.next_untitled_num,
-            self.theme_mode,
+            t.appearance.to_session_mode(),
+            Some(&self.active_theme_id),
         );
     }
 }
@@ -3937,6 +4152,37 @@ fn menu_item<'a>(
                 .size(metrics::CAPTION_FONT_SIZE)
                 .color(p.text_muted),
         ]
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .width(Length::Fill)
+    .style(menu_item_style(p))
+    .on_press(msg)
+    .into()
+}
+
+fn menu_item_checkable<'a>(
+    label: impl Into<String>,
+    shortcut: &'a str,
+    checked: bool,
+    msg: Message,
+    p: ZpadPalette,
+) -> Element<'a, Message> {
+    let mark: Element<'a, Message> = if checked {
+        chrome_icon(ChromeIconKind::Check, p.accent_primary, 13.0, 13.0)
+    } else {
+        space().width(13.0).height(13.0).into()
+    };
+    button(
+        row![
+            mark,
+            text(label.into()).size(metrics::UI_FONT_SIZE),
+            space().width(Length::Fill),
+            text(shortcut)
+                .size(metrics::CAPTION_FONT_SIZE)
+                .color(p.text_muted),
+        ]
+        .spacing(8)
         .align_y(Alignment::Center),
     )
     .padding([5, 10])

@@ -5396,6 +5396,9 @@ version = "0.1.0"
 dependencies = [
  "iced",
  "rfd",
+ "serde",
+ "serde_json",
+ "tempfile",
  "unicode-segmentation",
  "zpad-core",
  "zpad-highlight",

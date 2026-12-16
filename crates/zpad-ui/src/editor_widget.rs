@@ -140,7 +140,7 @@ impl Default for EditorViewState {
 pub struct EditorView<'a, Message> {
     doc: &'a Document,
     palette: ZpadPalette,
-    dark_mode: bool,
+    syntax_theme: &'a str,
     font_size: f32,
     focused: bool,
     show_whitespace: bool,
@@ -157,7 +157,7 @@ impl<'a, Message> EditorView<'a, Message> {
     pub fn new(
         doc: &'a Document,
         palette: ZpadPalette,
-        dark_mode: bool,
+        syntax_theme: &'a str,
         font_size: f32,
         focused: bool,
         show_whitespace: bool,
@@ -171,7 +171,7 @@ impl<'a, Message> EditorView<'a, Message> {
         Self {
             doc,
             palette,
-            dark_mode,
+            syntax_theme,
             font_size,
             focused,
             show_whitespace,
@@ -753,7 +753,7 @@ where
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<EditorViewState>();
@@ -768,6 +768,7 @@ where
         let active_line_idx = self.doc.cursor_position().line - 1;
         let selections = self.doc.all_selection_ranges();
         let all_carets = self.doc.all_carets();
+        let brace_pair = self.doc.matching_brace_pair();
 
         // 1. Backgrounds
         renderer.fill_quad(
@@ -799,7 +800,8 @@ where
             self.doc,
             self.doc.revision(),
             self.syntax_lang,
-            self.dark_mode,
+            self.syntax_theme,
+            p.is_dark,
             first_line,
             &rows,
         );
@@ -833,17 +835,18 @@ where
                     );
                 }
 
-                // Bookmark indicator in left gutter margin
+                // Bookmark indicator in left gutter margin (sleek rounded bookmark ribbon tag)
                 if self.doc.is_bookmarked(*line_idx) {
-                    let dot_sz = 7.0;
+                    let tag_w = 7.0;
+                    let tag_h = (line_h * 0.52).clamp(8.0, 11.0);
                     renderer.fill_quad(
                         Quad {
                             bounds: Rectangle::new(
-                                Point::new(bounds.x + 5.5, y + (line_h - dot_sz) * 0.5),
-                                Size::new(dot_sz, dot_sz),
+                                Point::new(bounds.x + 5.5, y + (line_h - tag_h) * 0.5),
+                                Size::new(tag_w, tag_h),
                             ),
                             border: Border {
-                                radius: Radius::from(3.5),
+                                radius: Radius::from(2.0),
                                 ..Border::default()
                             },
                             ..Quad::default()
@@ -968,6 +971,35 @@ where
                         }
                     }
 
+                    // Live matching brace-pair highlights
+                    if let Some((b1, b2)) = brace_pair {
+                        for b in [b1, b2] {
+                            if b >= line_start_byte && b < line_end_byte {
+                                let local = (b - line_start_byte).min(line_str.len());
+                                let col = visual_column_of(&line_str[..local]);
+                                let bx = text_origin_x + col as f32 * state.cell_width;
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(bx, y + 1.5),
+                                            Size::new(state.cell_width.max(4.0), (line_h - 3.0).max(4.0)),
+                                        ),
+                                        border: Border {
+                                            color: Color {
+                                                a: 0.65,
+                                                ..p.accent_primary
+                                            },
+                                            width: 1.0,
+                                            radius: Radius::from(2.0),
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(p.bg_brace_match),
+                                );
+                            }
+                        }
+                    }
+
                     // Whitespace guides (`·` and `→`)
                     if self.show_whitespace && !line_str.is_empty() {
                         let guides = whitespace_guide_line(line_str);
@@ -1050,28 +1082,47 @@ where
                         }
                     }
 
-                    // End-of-line marker when Show EOL is enabled
+                    // Framed end-of-line pill when Show EOL is enabled
                     if self.show_eol && *line_idx + 1 < total_lines {
                         let eol_label = self.doc.line_ending().label();
                         let end_col = visual_column_of(line_str);
-                        let ex = text_origin_x + end_col as f32 * state.cell_width + 4.0;
+                        let ex = text_origin_x + end_col as f32 * state.cell_width + 5.0;
+                        let pill_fs = (self.font_size - 3.5).max(8.5);
+                        let pill_w = eol_label.len() as f32 * (pill_fs * 0.62) + 8.0;
+                        let pill_h = (line_h - 5.0).max(11.0);
+                        let pill_y = y + (line_h - pill_h) * 0.5;
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(
+                                    Point::new(ex, pill_y),
+                                    Size::new(pill_w, pill_h),
+                                ),
+                                border: Border {
+                                    color: Color {
+                                        a: 0.45,
+                                        ..p.border_subtle
+                                    },
+                                    width: 1.0,
+                                    radius: Radius::from(3.0),
+                                },
+                                ..Quad::default()
+                            },
+                            Background::Color(p.bg_eol_pill),
+                        );
                         renderer.fill_text(
                             Text {
                                 content: eol_label.to_owned(),
-                                bounds: Size::new(60.0, line_h),
-                                size: Pixels((self.font_size - 3.0).max(9.0)),
-                                line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                bounds: Size::new(pill_w, pill_h),
+                                size: Pixels(pill_fs),
+                                line_height: text::LineHeight::Absolute(Pixels(pill_h)),
                                 font: Font::MONOSPACE,
-                                align_x: text::Alignment::Left,
+                                align_x: text::Alignment::Center,
                                 align_y: alignment::Vertical::Center,
                                 shaping: text::Shaping::Basic,
                                 wrapping: text::Wrapping::None,
                             },
-                            Point::new(ex, y + line_h * 0.5),
-                            Color {
-                                a: 0.48,
-                                ..p.text_muted
-                            },
+                            Point::new(ex + pill_w * 0.5, pill_y + pill_h * 0.5),
+                            p.text_muted,
                             text_area,
                         );
                     }
@@ -1124,6 +1175,10 @@ where
                     ((vis / total_lines as f32) * bounds.height).clamp(26.0, bounds.height);
                 let thumb_y = bounds.y
                     + (state.scroll_line / max_s).clamp(0.0, 1.0) * (bounds.height - thumb_h);
+                let sb_hover = state.is_dragging_scrollbar
+                    || cursor
+                        .position_in(bounds)
+                        .is_some_and(|pt| pt.x >= bounds.width - SCROLLBAR_WIDTH - 2.0);
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle::new(
@@ -1136,9 +1191,10 @@ where
                         },
                         ..Quad::default()
                     },
-                    Background::Color(Color {
-                        a: 0.45,
-                        ..p.text_muted
+                    Background::Color(if sb_hover {
+                        p.scrollbar_thumb_hover
+                    } else {
+                        p.scrollbar_thumb
                     }),
                 );
             }

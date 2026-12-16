@@ -22,7 +22,11 @@
 
 ## 2. Color Tokens
 
-Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, default)** and **Zpad Paper (Light)**.
+Zpad ships with an extensible data-driven **Theme Engine** (`ThemeRegistry` + `ZpadThemeFile`) supporting 6 built-in themes (*Zpad Slate*, *Zpad Paper*, *Solarized Dark*, *Solarized Light*, *Zpad Mocha*, *Nord Frost*) plus zero-code custom user overrides (`<ZpadData>/themes/*.json` or `./data/themes/*.json` in portable mode).
+
+### Built-In Palette & Semantic Tokens
+
+Every UI surface, contrast foreground (`accent.fg`), overlay shadow (`shadow.color`), hover-reactive scrollbar thumb (`scrollbar.thumb` / `scrollbar.thumb_hover`), live brace-pair highlight (`bg.brace_match`), framed EOL pill (`bg.eol_pill`), close hover (`window.close_bg` / `window.close_fg`), and paired `syntect` syntax scheme flows from `ZpadTheme` / `ZpadPalette`.
 
 ### Dark Theme — *Zpad Slate* (Matches App Icon Palette)
 
@@ -92,10 +96,11 @@ Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, 
 - `UI Body / Tabs / Inputs`: `13 px` (line-height `18 px`)
 - `Editor Default`: `14 px` (line-height `1.45×` = ~`20 px`, user-zoomable `9 px`–`48 px`)
 - **Chrome Heights & Integrated Layout (Compact Utility Density)**:
-  - **Custom Integrated Title Bar (`34 px`)**: Frameless `1 px`-bordered window chrome hosting the `18×18` Zpad emblem, flat menu triggers (`File`, `Edit`, `Search`, `View`, `Tools`, `Compare`), draggable centered title (`<file> — Zpad`), and pixel-accurate Canvas-drawn `1.25 px` vector caption buttons (`46×34`, `#C42B1C` close hover).
-  - **Tab Strip (`32 px`)**: Pure document tabs + Canvas `+` button. Active tab uses `bg.canvas` with zero bottom border (merging seamlessly into the editor canvas) and a crisp `2 px` top bar in `accent.primary`; inactive tabs sit on `bg.chrome` with `1 px` bottom/side dividers and `status.dirty` (`●`) markers.
-  - **Line-Number Gutter**: Synchronized dynamic-width gutter (`bg.gutter`, `1 px` `border.subtle` divider), `2.5 px` Rust-orange active-line edge indicator, clickable `7 px` Rust-orange bookmark dots in the left margin, and right-aligned tabular monospace line numbers.
-  - **Find/Replace, Go-To-Line & Command Palette**: Slim on-demand Find/Replace (`Ctrl+F`/`Ctrl+H`) and Go-To-Line (`Ctrl+G`) strips, plus a centered `500 px` Command Palette (`Ctrl+Shift+P`) with fuzzy command/transform/language/tab filtering.
+  - **Custom Integrated Title Bar (`34 px`)**: Frameless `1 px`-bordered window chrome hosting the `18×18` Zpad emblem, flat menu triggers (`File`, `Edit`, `Search`, `View`, `Tools`, `Compare`), draggable centered title (`<file> — Zpad`), compact monochrome right quick-actions (`Split View`, `Theme Picker`, `Command Palette`), and cached pixel-accurate vector caption buttons (`46×34`, `#C42B1C` close hover, dynamic `Maximize`/`Restore`).
+  - **Cached Vector / SDF Chrome Icons (`icons.rs`)**: `Quad` and `OnceLock`-cached anti-aliased SDF handles (`Check`, `Search`, `ChevronUp`/`Down`, `SplitPane`, `Palette`, `Bookmark`, `Command`, `Compare`, `Hex`, window controls) keep symbols razor-sharp across themes with zero per-frame allocations.
+  - **Seamless Tab Strip (`32 px`)**: Pure document tabs + Canvas `+` button. Active tab uses `bg.canvas` with zero bottom border and a crisp `2 px` top bar in `accent.primary`; inactive secondary Split View tabs show a subtle `2 px` muted top bar; other tabs sit on `bg.chrome` with `1 px` bottom/side dividers and `status.dirty` (`●`) markers.
+  - **Line-Number Gutter & Editor Canvas**: Synchronized dynamic-width gutter (`bg.gutter`, `1 px` `border.subtle` divider), `2.5 px` active-line edge indicator, rounded bookmark ribbon tags, live matching-brace highlights (`bg.brace_match` + `accent.primary` outline), framed EOL pills (`bg.eol_pill`), and hover-reactive `10 px` scrollbar thumbs (`scrollbar.thumb` / `scrollbar.thumb_hover`).
+  - **Find/Replace, Go-To-Line, Theme Picker & Command Palette**: Slim Find/Replace (`Ctrl+F`/`Ctrl+H`) strip with `Search` & `ChevronUp`/`ChevronDown` buttons, right-aligned swatch **Theme Picker** (`themes/*.json` hint), and centered `520 px` Command Palette (`Ctrl+Shift+P`).
   - **Dockable Search Results Drawer (`186 px`), Tab Compare, Split View (`F8`) & Hex Viewer**: Bottom results list for `Find All in Open Tabs` (`Ctrl+Shift+F`), aligned side-by-side diff view (`Compare` menu / `Ctrl+Alt+C`), dual independent `Split View` panes separated by a `1 px` `border.subtle` divider with a `2 px` top `accent.primary` focus indicator + pane header (`View 1` / `View 2`), and virtualized `HexView` (`OFFSET  HEX BYTES  |ASCII|`).
   - **Status Bar (`24 px`)**: Monospace-aligned numeric segments (`Ln X, Col Y   Sel Z` | `N lines · Size` | `N cursors` when multi-cursor active | `HEX` badge when in Hex Viewer | `Bookmarks: N` | Syntax Language | Zoom `%` | `CRLF`/`LF` | `UTF-8`), clickable for quick mode, language, zoom, EOL, and encoding switching.
   - **Scrollbar**: `10 px` track with subtle thumb (`text.muted` at 45% alpha); no intrusive minimap by default.

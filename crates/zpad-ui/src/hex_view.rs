@@ -13,7 +13,7 @@ use iced::advanced::widget::{Tree, Widget};
 use iced::alignment;
 use iced::border::Radius;
 use iced::{
-    Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme,
+    Background, Border, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme,
 };
 
 const BYTES_PER_ROW: usize = 16;
@@ -142,7 +142,7 @@ where
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
+        cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<HexViewState>();
@@ -278,6 +278,10 @@ where
                 let thumb_h = ((vis / total as f32) * bounds.height).clamp(26.0, bounds.height);
                 let thumb_y = bounds.y
                     + (state.scroll_row / max_s).clamp(0.0, 1.0) * (bounds.height - thumb_h);
+                let sb_hover = state.is_dragging_scrollbar
+                    || cursor
+                        .position_in(bounds)
+                        .is_some_and(|pt| pt.x >= bounds.width - SCROLLBAR_WIDTH - 2.0);
                 renderer.fill_quad(
                     Quad {
                         bounds: Rectangle::new(
@@ -290,9 +294,10 @@ where
                         },
                         ..Quad::default()
                     },
-                    Background::Color(Color {
-                        a: 0.45,
-                        ..p.text_muted
+                    Background::Color(if sb_hover {
+                        p.scrollbar_thumb_hover
+                    } else {
+                        p.scrollbar_thumb
                     }),
                 );
             }

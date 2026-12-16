@@ -13,7 +13,12 @@ path = "src/main.rs"
 [dependencies]
 iced.workspace = true
 rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 unicode-segmentation.workspace = true
 zpad-core = { path = "../zpad-core" }
 zpad-highlight = { path = "../zpad-highlight" }
 zpad-session = { path = "../zpad-session" }
+
+[dev-dependencies]
+tempfile.workspace = true

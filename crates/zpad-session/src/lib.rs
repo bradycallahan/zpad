@@ -50,6 +50,8 @@ pub struct SessionManifest {
     pub active_tab: usize,
     pub next_untitled_num: usize,
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub theme_id: Option<String>,
     pub tabs: Vec<SessionTabEntry>,
 }
 
@@ -104,6 +106,11 @@ impl SessionStore {
         &self.root
     }
 
+    /// Directory searched for user-defined JSON theme files (`themes/*.json`).
+    pub fn themes_dir(&self) -> PathBuf {
+        self.root.parent().unwrap_or(&self.root).join("themes")
+    }
+
     /// Persist a single tab's scratch text atomically under `tabs/<id>.txt`.
     pub fn save_tab_scratch(&self, id: &str, text_lf: &str) -> Result<String, SessionError> {
         let tabs_dir = self.root.join("tabs");
@@ -127,6 +134,18 @@ impl SessionStore {
         active_tab: usize,
         next_untitled_num: usize,
         theme: ThemeMode,
+    ) -> Result<(), SessionError> {
+        self.save_workspace_with_theme(docs, active_tab, next_untitled_num, theme, None)
+    }
+
+    /// Persist the full workspace manifest including an explicit extensible `theme_id`.
+    pub fn save_workspace_with_theme(
+        &self,
+        docs: &[Document],
+        active_tab: usize,
+        next_untitled_num: usize,
+        theme: ThemeMode,
+        theme_id: Option<&str>,
     ) -> Result<(), SessionError> {
         let mut entries = Vec::with_capacity(docs.len());
         let mut live_files = Vec::new();
@@ -168,6 +187,7 @@ impl SessionStore {
             active_tab: active_tab.min(entries.len().saturating_sub(1)),
             next_untitled_num,
             theme,
+            theme_id: theme_id.map(str::to_owned),
             tabs: entries,
         };
         let json = serde_json::to_vec_pretty(&manifest)?;

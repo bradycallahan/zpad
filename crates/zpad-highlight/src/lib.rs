@@ -88,8 +88,18 @@ fn resolve_syntax(lang: &SyntaxLanguage, path: Option<&Path>) -> Option<&'static
     }
 }
 
-fn resolve_theme(dark: bool) -> &'static Theme {
+/// List built-in `syntect` syntax theme names.
+pub fn available_themes() -> Vec<String> {
+    let mut names: Vec<String> = theme_set().themes.keys().cloned().collect();
+    names.sort_unstable();
+    names
+}
+
+fn resolve_theme(theme_name: &str, dark: bool) -> &'static Theme {
     let ts = theme_set();
+    if let Some(found) = ts.themes.get(theme_name) {
+        return found;
+    }
     if dark {
         ts.themes
             .get("base16-ocean.dark")
@@ -109,6 +119,7 @@ pub struct HighlightCache {
     cached_doc_id: String,
     cached_revision: u64,
     cached_lang: String,
+    cached_theme: String,
     cached_dark: bool,
     /// Checkpoints stored every `CHECKPOINT_STRIDE` lines.
     checkpoints: HashMap<usize, (ParseState, syntect::highlighting::HighlightState)>,
@@ -122,11 +133,13 @@ impl HighlightCache {
     /// Highlight only the requested visible lines `[first_line .. first_line + rows.len()]`.
     ///
     /// Respects `MAX_HIGHLIGHT_BYTES` and `MAX_HIGHLIGHT_LINE_BYTES` circuit breakers.
+    #[allow(clippy::too_many_arguments)]
     pub fn highlight_viewport(
         &mut self,
         doc: &Document,
         revision: u64,
         lang: &SyntaxLanguage,
+        theme_name: &str,
         dark: bool,
         first_line: usize,
         rows: &[(usize, String, bool)],
@@ -146,17 +159,19 @@ impl HighlightCache {
         if self.cached_doc_id != doc.id()
             || self.cached_revision != revision
             || self.cached_lang != lang_key
+            || self.cached_theme != theme_name
             || self.cached_dark != dark
         {
             self.cached_doc_id = doc.id().to_owned();
             self.cached_revision = revision;
             self.cached_lang = lang_key;
+            self.cached_theme = theme_name.to_owned();
             self.cached_dark = dark;
             self.checkpoints.clear();
         }
 
         let ss = syntax_set();
-        let theme = resolve_theme(dark);
+        let theme = resolve_theme(theme_name, dark);
         let highlighter = syntect::highlighting::Highlighter::new(theme);
 
         // Find nearest cached checkpoint <= first_line
@@ -283,7 +298,15 @@ mod tests {
         );
         let rows = doc.viewport_lines(0, 10, 4096);
         let mut cache = HighlightCache::new();
-        let spans = cache.highlight_viewport(&doc, 1, &SyntaxLanguage::Auto, true, 0, &rows);
+        let spans = cache.highlight_viewport(
+            &doc,
+            1,
+            &SyntaxLanguage::Auto,
+            "base16-ocean.dark",
+            true,
+            0,
+            &rows,
+        );
         assert_eq!(spans.len(), rows.len());
         assert!(!spans[0].is_empty());
     }

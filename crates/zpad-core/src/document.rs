@@ -290,31 +290,31 @@ impl Document {
         Ok(true)
     }
 
-    /// Find matching brace `() [] {}` for the delimiter at or immediately before `cursor_byte` (`Ctrl+B`).
-    pub fn matching_brace_byte(&self) -> Option<usize> {
-        let src = self.rope.to_string();
-        let bytes = src.as_bytes();
-        if bytes.is_empty() {
+    /// Find the `(brace_byte, matching_brace_byte)` pair for `() [] {}` adjacent to `cursor_byte`.
+    ///
+    /// Returns `None` in $O(1)$ when the cursor is not beside a bracket delimiter.
+    pub fn matching_brace_pair(&self) -> Option<(usize, usize)> {
+        const MAX_BRACE_SCAN: usize = 256 * 1024;
+        let total = self.rope.byte_len();
+        if total == 0 {
             return None;
         }
-        let probe = if self.cursor_byte < bytes.len()
-            && matches!(
-                bytes[self.cursor_byte],
-                b'(' | b')' | b'[' | b']' | b'{' | b'}'
-            ) {
+        let win_lo = self.cursor_byte.saturating_sub(1);
+        let win_hi = (self.cursor_byte + 1).min(total);
+        let adj = self.rope.byte_slice(win_lo..win_hi).to_string();
+        let adj_bytes = adj.as_bytes();
+        let at_cursor = self.cursor_byte - win_lo;
+
+        let is_brace = |b: u8| matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}');
+        let probe = if at_cursor < adj_bytes.len() && is_brace(adj_bytes[at_cursor]) {
             self.cursor_byte
-        } else if self.cursor_byte > 0
-            && matches!(
-                bytes[self.cursor_byte - 1],
-                b'(' | b')' | b'[' | b']' | b'{' | b'}'
-            )
-        {
+        } else if at_cursor > 0 && is_brace(adj_bytes[at_cursor - 1]) {
             self.cursor_byte - 1
         } else {
             return None;
         };
 
-        let ch = bytes[probe];
+        let ch = adj_bytes[probe - win_lo];
         let (target, forward) = match ch {
             b'(' => (b')', true),
             b'[' => (b']', true),
@@ -327,30 +327,40 @@ impl Document {
 
         let mut depth = 0isize;
         if forward {
-            for (i, &b) in bytes.iter().enumerate().skip(probe) {
+            let scan_hi = (probe + MAX_BRACE_SCAN).min(total);
+            let slice = self.rope.byte_slice(probe..scan_hi).to_string();
+            for (rel, &b) in slice.as_bytes().iter().enumerate() {
                 if b == ch {
                     depth += 1;
                 } else if b == target {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(i);
+                        return Some((probe, probe + rel));
                     }
                 }
             }
         } else {
-            for i in (0..=probe).rev() {
-                let b = bytes[i];
+            let scan_lo = probe.saturating_sub(MAX_BRACE_SCAN);
+            let slice = self.rope.byte_slice(scan_lo..=probe).to_string();
+            let bytes = slice.as_bytes();
+            for rel in (0..bytes.len()).rev() {
+                let b = bytes[rel];
                 if b == ch {
                     depth += 1;
                 } else if b == target {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(i);
+                        return Some((probe, scan_lo + rel));
                     }
                 }
             }
         }
         None
+    }
+
+    /// Find matching brace `() [] {}` for the delimiter at or immediately before `cursor_byte` (`Ctrl+B`).
+    pub fn matching_brace_byte(&self) -> Option<usize> {
+        self.matching_brace_pair().map(|(_, mate)| mate)
     }
 
     /// Toggle line comment prefix (e.g. `// `) across current line or selected lines (`Ctrl+Q`).
