@@ -12,8 +12,10 @@ pub mod transforms;
 pub use diff::{DiffReport, DiffRow, DiffTag, diff_texts};
 pub use document::{CursorPosition, Document, DocumentError};
 pub use encoding::{LineEnding, TextEncoding};
-pub use search::{SearchError, SearchMatch, SearchOptions};
-pub use transforms::{SortMode, TransformError};
+pub use search::{
+    DiskSearchHit, SearchError, SearchMatch, SearchOptions, find_in_files, word_at_byte,
+};
+pub use transforms::{CaseMode, SortMode, SummaryStats, TransformError, summarize_text};
 
 #[cfg(test)]
 mod tests {
@@ -186,5 +188,44 @@ mod tests {
         let rep = diff_texts("a\nb\nc\n", "a\nx\nc\nd\n");
         assert_eq!(rep.deleted_lines, 1);
         assert_eq!(rep.inserted_lines, 2);
+
+        // Brace matching, comment toggle, inverse bookmark
+        let mut code = Document::from_text(
+            "2",
+            "main.rs",
+            None,
+            "fn f() {\n    let x = 1;\n}\n",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        code.set_cursor_byte(7, false); // at '{'
+        let close = code.matching_brace_byte().unwrap();
+        assert_eq!(close, 24);
+        code.goto_line(2);
+        code.toggle_line_comment("// ");
+        assert!(code.line_text(1).unwrap().starts_with("// "));
+        code.toggle_line_comment("// ");
+        assert!(!code.line_text(1).unwrap().starts_with("// "));
+        code.inverse_bookmarks();
+        assert_eq!(code.bookmark_count(), code.line_count());
+    }
+
+    #[test]
+    fn wave3_transforms_case_hex_xml_and_summary() {
+        assert_eq!(convert_case("hello world", CaseMode::Title), "Hello World");
+        assert_eq!(convert_case("AbC", CaseMode::Invert), "aBc");
+        assert_eq!(ascii_to_hex("Hi!"), "48 69 21");
+        assert_eq!(hex_to_ascii("48 69 21").unwrap(), "Hi!");
+        assert_eq!(tabs_to_spaces("\tHi", 4), "    Hi");
+        assert_eq!(leading_spaces_to_tabs("    Hi", 4), "\tHi");
+
+        let xml = xml_pretty("<root><item>ok</item></root>");
+        assert!(xml.contains("\n  <item>ok</item>\n"));
+        assert_eq!(xml_minify(&xml), "<root><item>ok</item></root>");
+
+        let stats = summarize_text("one two\nthree");
+        assert_eq!(stats.lines, 2);
+        assert_eq!(stats.words, 3);
+        assert_eq!(stats.chars_no_spaces, 11);
     }
 }

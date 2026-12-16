@@ -10,22 +10,24 @@ use iced::widget::{
     button, column, container, image, mouse_area, operation, row, scrollable, space, stack, text,
     text_input,
 };
-use iced::window::{self, Direction};
+use iced::window::{self, Direction, Level, Mode};
 use iced::{Alignment, Element, Font, Length, Padding, Size, Subscription, Task, Theme, clipboard};
 use icons::{ChromeIconKind, chrome_icon};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::{
     ZpadPalette, accent_rule_style, canvas_surface_style, chrome_bar_style, diff_row_style,
     divider_style, ghost_button_style, input_style, menu_item_style, menu_popup_style,
     menu_trigger_style, metrics, palette_row_style, subtle_button_style, tab_button_style,
     window_control_style, window_frame_style,
 };
-use zpad_core::search::{SearchOptions, find_next, find_prev};
+use zpad_core::search::{SearchOptions, find_in_files, find_next, find_prev, word_at_byte};
 use zpad_core::transforms::{
-    SortMode, base64_decode, base64_encode, deduplicate_lines, json_minify, json_pretty,
-    remove_empty_lines, sort_lines, trim_lines, url_decode, url_encode,
+    CaseMode, SortMode, ascii_to_hex, base64_decode, base64_encode, convert_case,
+    deduplicate_consecutive_lines, deduplicate_lines, eol_to_space, hex_to_ascii, json_minify,
+    json_pretty, leading_spaces_to_tabs, remove_empty_lines, reverse_lines, sort_lines,
+    summarize_text, tabs_to_spaces, trim_lines, url_decode, url_encode, xml_minify, xml_pretty,
 };
 use zpad_core::{DiffReport, DiffTag, Document, LineEnding, SearchMatch, TextEncoding, diff_texts};
 use zpad_highlight::{HighlightCache, SyntaxLanguage};
@@ -63,27 +65,57 @@ enum MenuKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TransformKind {
+    CaseUpper,
+    CaseLower,
+    CaseTitle,
+    CaseSentence,
+    CaseInvert,
     SortLexAsc,
+    SortLexDesc,
+    SortCaseInsensitive,
     SortNumericAsc,
+    SortNumericDesc,
+    SortLengthAsc,
+    ReverseLines,
     DedupLines,
+    DedupConsecutive,
     TrimLines,
     RemoveEmptyLines,
+    EolToSpace,
+    TabsToSpaces,
+    SpacesToTabs,
     Base64Encode,
     Base64Decode,
     UrlEncode,
     UrlDecode,
+    AsciiToHex,
+    HexToAscii,
     JsonPretty,
     JsonMinify,
+    XmlPretty,
+    XmlMinify,
 }
 
 #[derive(Debug, Clone)]
-struct TabSearchHit {
-    tab_idx: usize,
-    tab_title: String,
+struct SearchResultHit {
+    tab_idx: Option<usize>,
+    path: Option<PathBuf>,
+    label: String,
     line_1based: usize,
     start_byte: usize,
     end_byte: usize,
     preview: String,
+}
+
+#[derive(Debug, Clone)]
+struct ClosedTabSnapshot {
+    title: String,
+    path: Option<PathBuf>,
+    text_lf: String,
+    encoding: TextEncoding,
+    line_ending: LineEnding,
+    cursor_byte: usize,
+    language: SyntaxLanguage,
 }
 
 #[derive(Debug, Clone)]
@@ -103,17 +135,36 @@ enum Message {
     SelectTab(usize),
     NewTab,
     CloseTab(usize),
+    CloseOtherTabs,
+    CloseAllTabs,
+    ReopenClosedTab,
     NextTab,
     PrevTab,
     OpenFileDialog,
+    ReloadActiveTab,
     SaveActiveTab,
     SaveActiveTabAs,
+    SaveCopyAs,
     SaveAllTabs,
+    OpenContainingFolder,
+    CopyPathInfo(u8),
     ToggleTheme,
     ToggleWhitespace,
+    ToggleEolSymbols,
+    ToggleAlwaysOnTop,
+    ToggleFullscreen,
+    ToggleDistractionFree,
+    ToggleTailMonitoring,
+    TailTick,
+    ShowSummary,
     CycleLanguage,
     SetLanguage(SyntaxLanguage),
     OpenFindBar(bool),
+    OpenFindInFilesBar,
+    FindInFilesDirChanged(String),
+    FindInFilesExtChanged(String),
+    BrowseFindInFilesDir,
+    RunFindInFiles,
     FindAllInOpenTabs,
     JumpSearchResult(usize),
     CloseSearchResults,
@@ -132,13 +183,16 @@ enum Message {
     ToggleWholeWord,
     FindNext,
     FindPrev,
+    VolatileFind(bool),
     ReplaceOne,
     ReplaceAll,
     ToggleBookmark,
     JumpBookmark(bool),
     CopyBookmarkedLines,
+    CutBookmarkedLines,
     DeleteBookmarkedLines,
     KeepOnlyBookmarkedLines,
+    InverseBookmarks,
     ClearBookmarks,
     StartCompareWith(usize),
     CloseCompare,
@@ -155,19 +209,34 @@ enum Message {
 enum PaletteAction {
     NewTab,
     OpenFile,
+    ReloadFile,
     Save,
     SaveAs,
+    SaveCopyAs,
     SaveAll,
+    ReopenClosedTab,
+    CloseOtherTabs,
+    OpenContainingFolder,
     Find,
     Replace,
     FindInAllTabs,
+    FindInFiles,
     GoToLine,
+    MatchingBrace,
+    ToggleComment,
     ToggleBookmark,
     NextBookmark,
+    InverseBookmarks,
     CopyBookmarks,
     DeleteBookmarks,
     KeepOnlyBookmarks,
     ToggleWhitespace,
+    ToggleEol,
+    ToggleAlwaysOnTop,
+    ToggleFullscreen,
+    ToggleDistractionFree,
+    ToggleTail,
+    ShowSummary,
     ToggleTheme,
     ZoomIn,
     ZoomOut,
@@ -199,17 +268,28 @@ struct ZpadApp {
     last_title_click: Option<Instant>,
     tabs: Vec<Document>,
     tab_languages: Vec<SyntaxLanguage>,
+    closed_tabs: Vec<ClosedTabSnapshot>,
     active_tab: usize,
     next_untitled_num: usize,
     theme_mode: ThemeMode,
     font_size: f32,
     show_whitespace: bool,
+    show_eol: bool,
+    always_on_top: bool,
+    is_fullscreen: bool,
+    distraction_free: bool,
+    tail_monitoring: bool,
+    last_tail_len: u64,
+    last_tail_check: Instant,
     editor_focused: bool,
     open_menu: Option<MenuKind>,
     session: Option<SessionStore>,
     highlight_cache: RefCell<HighlightCache>,
     show_find: bool,
     show_replace: bool,
+    show_find_in_files: bool,
+    find_in_files_dir: String,
+    find_in_files_ext: String,
     show_goto: bool,
     show_palette: bool,
     palette_query: String,
@@ -220,7 +300,7 @@ struct ZpadApp {
     search_opts: SearchOptions,
     matches: Vec<SearchMatch>,
     active_match_idx: Option<usize>,
-    search_results: Vec<TabSearchHit>,
+    search_results: Vec<SearchResultHit>,
     show_results_panel: bool,
     compare_view: Option<CompareState>,
     status_notice: Option<(String, bool)>,
@@ -284,23 +364,37 @@ impl ZpadApp {
         }
 
         let tab_languages = vec![SyntaxLanguage::Auto; tabs.len()];
+        let default_dir = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_owned());
 
         let app = Self {
             window_id: None,
             last_title_click: None,
             tabs,
             tab_languages,
+            closed_tabs: Vec::new(),
             active_tab,
             next_untitled_num,
             theme_mode,
             font_size: metrics::DEFAULT_EDITOR_FONT_SIZE,
             show_whitespace: false,
+            show_eol: false,
+            always_on_top: false,
+            is_fullscreen: false,
+            distraction_free: false,
+            tail_monitoring: false,
+            last_tail_len: 0,
+            last_tail_check: Instant::now(),
             editor_focused: true,
             open_menu: None,
             session,
             highlight_cache: RefCell::new(HighlightCache::new()),
             show_find: false,
             show_replace: false,
+            show_find_in_files: false,
+            find_in_files_dir: default_dir,
+            find_in_files_ext: String::new(),
             show_goto: false,
             show_palette: false,
             palette_query: String::new(),
@@ -328,7 +422,8 @@ impl ZpadApp {
     fn title(&self) -> String {
         let doc = &self.tabs[self.active_tab];
         let dirty = if doc.is_dirty() { " •" } else { "" };
-        format!("{}{} — Zpad", doc.title(), dirty)
+        let tail = if self.tail_monitoring { " [TAIL]" } else { "" };
+        format!("{}{}{} — Zpad", doc.title(), dirty, tail)
     }
 
     fn theme(&self) -> Theme {
@@ -336,7 +431,7 @@ impl ZpadApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             keyboard::listen().map(Message::KeyboardEvent),
             iced::event::listen_with(|event, _status, _id| match event {
                 iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
@@ -344,7 +439,11 @@ impl ZpadApp {
                 }
                 _ => None,
             }),
-        ])
+        ];
+        if self.tail_monitoring {
+            subs.push(window::frames().map(|_| Message::TailTick));
+        }
+        Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -419,6 +518,7 @@ impl ZpadApp {
                 self.open_menu = None;
                 if idx < self.tabs.len() {
                     self.active_tab = idx;
+                    self.tail_monitoring = false;
                     self.compare_view = None;
                     self.editor_focused = true;
                     self.persist_session();
@@ -437,10 +537,51 @@ impl ZpadApp {
                 self.compare_view = None;
                 self.close_tab(idx);
             }
+            Message::CloseOtherTabs => {
+                self.open_menu = None;
+                self.compare_view = None;
+                let keep = self.active_tab;
+                for i in (0..self.tabs.len()).rev() {
+                    if i != keep {
+                        self.close_tab(i);
+                    }
+                }
+            }
+            Message::CloseAllTabs => {
+                self.open_menu = None;
+                self.compare_view = None;
+                while self.tabs.len() > 1 {
+                    self.close_tab(self.tabs.len() - 1);
+                }
+                self.close_tab(0);
+            }
+            Message::ReopenClosedTab => {
+                self.open_menu = None;
+                if let Some(snap) = self.closed_tabs.pop() {
+                    let id = fresh_tab_id(self.tabs.len() + 1);
+                    let mut doc = Document::from_text(
+                        id,
+                        snap.title,
+                        snap.path,
+                        &snap.text_lf,
+                        snap.encoding,
+                        snap.line_ending,
+                    );
+                    doc.set_cursor_byte(snap.cursor_byte, false);
+                    self.tabs.push(doc);
+                    self.tab_languages.push(snap.language);
+                    self.active_tab = self.tabs.len() - 1;
+                    self.editor_focused = true;
+                    self.persist_session();
+                } else {
+                    self.status_notice = Some(("No recently closed tabs".to_owned(), false));
+                }
+            }
             Message::NextTab => {
                 self.open_menu = None;
                 if self.tabs.len() > 1 {
                     self.active_tab = (self.active_tab + 1) % self.tabs.len();
+                    self.tail_monitoring = false;
                     self.compare_view = None;
                     self.persist_session();
                 }
@@ -453,6 +594,7 @@ impl ZpadApp {
                     } else {
                         self.active_tab - 1
                     };
+                    self.tail_monitoring = false;
                     self.compare_view = None;
                     self.persist_session();
                 }
@@ -464,6 +606,23 @@ impl ZpadApp {
                     self.open_path(path);
                 }
             }
+            Message::ReloadActiveTab => {
+                self.open_menu = None;
+                let doc = &mut self.tabs[self.active_tab];
+                match doc.reload_from_disk() {
+                    Ok(true) => {
+                        let title = doc.title().to_owned();
+                        self.persist_session();
+                        self.status_notice = Some((format!("Reloaded {title}"), false));
+                    }
+                    Ok(false) => {
+                        self.status_notice = Some(("Tab has no file on disk".to_owned(), true));
+                    }
+                    Err(err) => {
+                        self.status_notice = Some((format!("Reload failed: {err}"), true));
+                    }
+                }
+            }
             Message::SaveActiveTab => {
                 self.open_menu = None;
                 self.save_active(false);
@@ -472,9 +631,53 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.save_active(true);
             }
+            Message::SaveCopyAs => {
+                self.open_menu = None;
+                let doc = &self.tabs[self.active_tab];
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name(doc.title())
+                    .save_file()
+                {
+                    match std::fs::write(&path, doc.to_bytes()) {
+                        Ok(()) => {
+                            self.status_notice =
+                                Some((format!("Saved copy to {}", path.display()), false));
+                        }
+                        Err(err) => {
+                            self.status_notice = Some((format!("Save copy failed: {err}"), true));
+                        }
+                    }
+                }
+            }
             Message::SaveAllTabs => {
                 self.open_menu = None;
                 self.save_all();
+            }
+            Message::OpenContainingFolder => {
+                self.open_menu = None;
+                if let Some(path) = self.tabs[self.active_tab].path() {
+                    open_in_file_manager(path);
+                } else {
+                    self.status_notice = Some(("Tab is not saved on disk yet".to_owned(), true));
+                }
+            }
+            Message::CopyPathInfo(kind) => {
+                self.open_menu = None;
+                let doc = &self.tabs[self.active_tab];
+                let value = match (kind, doc.path()) {
+                    (0, Some(p)) => p.to_string_lossy().into_owned(),
+                    (1, Some(p)) => p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| doc.title().to_owned()),
+                    (2, Some(p)) => p
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    (_, _) => doc.title().to_owned(),
+                };
+                self.status_notice = Some((format!("Copied: {value}"), false));
+                return clipboard::write(value);
             }
             Message::ToggleTheme => {
                 self.open_menu = None;
@@ -487,6 +690,92 @@ impl ZpadApp {
             Message::ToggleWhitespace => {
                 self.open_menu = None;
                 self.show_whitespace = !self.show_whitespace;
+            }
+            Message::ToggleEolSymbols => {
+                self.open_menu = None;
+                self.show_eol = !self.show_eol;
+            }
+            Message::ToggleAlwaysOnTop => {
+                self.open_menu = None;
+                self.always_on_top = !self.always_on_top;
+                if let Some(id) = self.window_id {
+                    return window::set_level(
+                        id,
+                        if self.always_on_top {
+                            Level::AlwaysOnTop
+                        } else {
+                            Level::Normal
+                        },
+                    );
+                }
+            }
+            Message::ToggleFullscreen => {
+                self.open_menu = None;
+                self.is_fullscreen = !self.is_fullscreen;
+                if let Some(id) = self.window_id {
+                    return window::set_mode(
+                        id,
+                        if self.is_fullscreen {
+                            Mode::Fullscreen
+                        } else {
+                            Mode::Windowed
+                        },
+                    );
+                }
+            }
+            Message::ToggleDistractionFree => {
+                self.open_menu = None;
+                self.distraction_free = !self.distraction_free;
+                self.editor_focused = true;
+            }
+            Message::ToggleTailMonitoring => {
+                self.open_menu = None;
+                if let Some(path) = self.tabs[self.active_tab].path() {
+                    self.tail_monitoring = !self.tail_monitoring;
+                    if self.tail_monitoring {
+                        self.last_tail_len = std::fs::metadata(path).map_or(0, |m| m.len());
+                        self.tabs[self.active_tab].move_doc_end(false);
+                        self.status_notice = Some(("Tail -f monitoring enabled".to_owned(), false));
+                    } else {
+                        self.status_notice = Some(("Tail -f monitoring stopped".to_owned(), false));
+                    }
+                } else {
+                    self.status_notice =
+                        Some(("Tail -f requires a saved file on disk".to_owned(), true));
+                }
+            }
+            Message::TailTick => {
+                if self.tail_monitoring
+                    && self.last_tail_check.elapsed() >= Duration::from_millis(500)
+                {
+                    self.last_tail_check = Instant::now();
+                    if let Some(path) = self.tabs[self.active_tab].path().map(PathBuf::from)
+                        && let Ok(meta) = std::fs::metadata(&path)
+                    {
+                        let len = meta.len();
+                        if len != self.last_tail_len {
+                            self.last_tail_len = len;
+                            if self.tabs[self.active_tab].reload_from_disk().is_ok() {
+                                self.tabs[self.active_tab].move_doc_end(false);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::ShowSummary => {
+                self.open_menu = None;
+                let stats = summarize_text(&self.tabs[self.active_tab].text());
+                self.status_notice = Some((
+                    format!(
+                        "Summary — {} words · {} chars ({} non-space) · {} lines · {}",
+                        stats.words,
+                        stats.chars,
+                        stats.chars_no_spaces,
+                        stats.lines,
+                        format_bytes(stats.bytes),
+                    ),
+                    false,
+                ));
             }
             Message::CycleLanguage => {
                 self.open_menu = None;
@@ -514,6 +803,7 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.show_goto = false;
                 self.show_palette = false;
+                self.show_find_in_files = false;
                 self.show_find = true;
                 self.show_replace = with_replace;
                 self.editor_focused = false;
@@ -526,18 +816,56 @@ impl ZpadApp {
                 self.refresh_matches();
                 return operation::focus(self.find_input_id.clone());
             }
+            Message::OpenFindInFilesBar => {
+                self.open_menu = None;
+                self.show_goto = false;
+                self.show_palette = false;
+                self.show_replace = false;
+                self.show_find = true;
+                self.show_find_in_files = true;
+                self.editor_focused = false;
+                if let Some(dir) = self.tabs[self.active_tab]
+                    .path()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+                {
+                    self.find_in_files_dir = dir;
+                }
+                return operation::focus(self.find_input_id.clone());
+            }
+            Message::FindInFilesDirChanged(d) => {
+                self.find_in_files_dir = d;
+            }
+            Message::FindInFilesExtChanged(e) => {
+                self.find_in_files_ext = e;
+            }
+            Message::BrowseFindInFilesDir => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.find_in_files_dir = dir.to_string_lossy().into_owned();
+                }
+            }
+            Message::RunFindInFiles => {
+                self.run_find_in_files();
+            }
             Message::FindAllInOpenTabs => {
                 self.open_menu = None;
                 self.run_find_in_all_tabs();
             }
             Message::JumpSearchResult(idx) => {
-                if let Some(hit) = self.search_results.get(idx).cloned()
-                    && hit.tab_idx < self.tabs.len()
-                {
-                    self.active_tab = hit.tab_idx;
-                    self.compare_view = None;
-                    self.tabs[hit.tab_idx].set_selection(hit.start_byte, hit.end_byte);
-                    self.editor_focused = true;
+                if let Some(hit) = self.search_results.get(idx).cloned() {
+                    if let Some(tab_idx) = hit.tab_idx {
+                        if tab_idx < self.tabs.len() {
+                            self.active_tab = tab_idx;
+                            self.compare_view = None;
+                            self.tabs[tab_idx].set_selection(hit.start_byte, hit.end_byte);
+                            self.editor_focused = true;
+                        }
+                    } else if let Some(path) = hit.path {
+                        self.compare_view = None;
+                        self.open_path(path);
+                        self.tabs[self.active_tab].set_selection(hit.start_byte, hit.end_byte);
+                        self.editor_focused = true;
+                    }
                 }
             }
             Message::CloseSearchResults => {
@@ -548,6 +876,7 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.show_find = false;
                 self.show_replace = false;
+                self.show_find_in_files = false;
                 self.show_palette = false;
                 self.show_goto = true;
                 self.editor_focused = false;
@@ -574,6 +903,7 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.show_find = false;
                 self.show_replace = false;
+                self.show_find_in_files = false;
                 self.show_goto = false;
                 self.show_palette = true;
                 self.palette_query.clear();
@@ -603,8 +933,10 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.show_find = false;
                 self.show_replace = false;
+                self.show_find_in_files = false;
                 self.show_goto = false;
                 self.show_palette = false;
+                self.distraction_free = false;
                 self.editor_focused = true;
                 self.status_notice = None;
             }
@@ -632,6 +964,18 @@ impl ZpadApp {
             }
             Message::FindPrev => {
                 self.jump_match(false);
+            }
+            Message::VolatileFind(forward) => {
+                let doc = &self.tabs[self.active_tab];
+                let q = doc
+                    .selected_text()
+                    .filter(|s| !s.is_empty() && !s.contains('\n'))
+                    .or_else(|| word_at_byte(doc.rope(), doc.cursor_byte()));
+                if let Some(word) = q {
+                    self.find_query = word;
+                    self.refresh_matches();
+                    self.jump_match(forward);
+                }
             }
             Message::ReplaceOne => {
                 self.replace_current_match();
@@ -661,6 +1005,18 @@ impl ZpadApp {
                     return clipboard::write(text);
                 }
             }
+            Message::CutBookmarkedLines => {
+                self.open_menu = None;
+                let text = self.tabs[self.active_tab].copy_bookmarked_lines();
+                if text.is_empty() {
+                    self.status_notice = Some(("No bookmarked lines".to_owned(), false));
+                } else {
+                    let removed = self.tabs[self.active_tab].filter_bookmarked_lines(false);
+                    self.after_doc_edit();
+                    self.status_notice = Some((format!("Cut {removed} bookmarked line(s)"), false));
+                    return clipboard::write(text);
+                }
+            }
             Message::DeleteBookmarkedLines => {
                 self.open_menu = None;
                 let removed = self.tabs[self.active_tab].filter_bookmarked_lines(false);
@@ -672,6 +1028,10 @@ impl ZpadApp {
                 let removed = self.tabs[self.active_tab].filter_bookmarked_lines(true);
                 self.after_doc_edit();
                 self.status_notice = Some((format!("Removed {removed} unmarked line(s)"), false));
+            }
+            Message::InverseBookmarks => {
+                self.open_menu = None;
+                self.tabs[self.active_tab].inverse_bookmarks();
             }
             Message::ClearBookmarks => {
                 self.open_menu = None;
@@ -779,11 +1139,11 @@ impl ZpadApp {
                             Key::Character("p") | Key::Character("P") if shift => {
                                 return self.update(Message::OpenCommandPalette);
                             }
+                            Key::Character("t") | Key::Character("T") if shift => {
+                                return self.update(Message::ReopenClosedTab);
+                            }
                             Key::Character("f") | Key::Character("F") if shift => {
-                                if self.find_query.is_empty() {
-                                    return self.update(Message::OpenFindBar(false));
-                                }
-                                return self.update(Message::FindAllInOpenTabs);
+                                return self.update(Message::OpenFindInFilesBar);
                             }
                             Key::Character("n") => {
                                 self.open_menu = None;
@@ -796,6 +1156,9 @@ impl ZpadApp {
                                     self.compare_view = None;
                                     self.open_path(path);
                                 }
+                            }
+                            Key::Character("r") => {
+                                return self.update(Message::ReloadActiveTab);
                             }
                             Key::Character("s") if shift => {
                                 self.open_menu = None;
@@ -832,6 +1195,9 @@ impl ZpadApp {
                             Key::Named(key::Named::F2) => {
                                 return self.update(Message::ToggleBookmark);
                             }
+                            Key::Named(key::Named::F3) => {
+                                return self.update(Message::VolatileFind(!shift));
+                            }
                             _ => {}
                         }
                     } else if ctrl && alt {
@@ -847,7 +1213,12 @@ impl ZpadApp {
                             _ => {}
                         }
                     } else if alt && matches!(key.as_ref(), Key::Character("z")) {
-                        return self.update(Message::ToggleWhitespace);
+                        self.show_whitespace = !self.show_whitespace;
+                        self.show_eol = self.show_whitespace;
+                    } else if matches!(key.as_ref(), Key::Named(key::Named::F11)) {
+                        return self.update(Message::ToggleFullscreen);
+                    } else if matches!(key.as_ref(), Key::Named(key::Named::F12)) {
+                        return self.update(Message::ToggleDistractionFree);
                     } else if matches!(key.as_ref(), Key::Named(key::Named::Escape)) {
                         return self.update(Message::CloseOverlays);
                     } else if matches!(key.as_ref(), Key::Named(key::Named::F3)) {
@@ -866,19 +1237,38 @@ impl ZpadApp {
         match action {
             PaletteAction::NewTab => self.update(Message::NewTab),
             PaletteAction::OpenFile => self.update(Message::OpenFileDialog),
+            PaletteAction::ReloadFile => self.update(Message::ReloadActiveTab),
             PaletteAction::Save => self.update(Message::SaveActiveTab),
             PaletteAction::SaveAs => self.update(Message::SaveActiveTabAs),
+            PaletteAction::SaveCopyAs => self.update(Message::SaveCopyAs),
             PaletteAction::SaveAll => self.update(Message::SaveAllTabs),
+            PaletteAction::ReopenClosedTab => self.update(Message::ReopenClosedTab),
+            PaletteAction::CloseOtherTabs => self.update(Message::CloseOtherTabs),
+            PaletteAction::OpenContainingFolder => self.update(Message::OpenContainingFolder),
             PaletteAction::Find => self.update(Message::OpenFindBar(false)),
             PaletteAction::Replace => self.update(Message::OpenFindBar(true)),
             PaletteAction::FindInAllTabs => self.update(Message::FindAllInOpenTabs),
+            PaletteAction::FindInFiles => self.update(Message::OpenFindInFilesBar),
             PaletteAction::GoToLine => self.update(Message::OpenGoToLine),
+            PaletteAction::MatchingBrace => {
+                self.update(Message::Editor(EditorEvent::GotoMatchingBrace))
+            }
+            PaletteAction::ToggleComment => {
+                self.update(Message::Editor(EditorEvent::ToggleLineComment))
+            }
             PaletteAction::ToggleBookmark => self.update(Message::ToggleBookmark),
             PaletteAction::NextBookmark => self.update(Message::JumpBookmark(true)),
+            PaletteAction::InverseBookmarks => self.update(Message::InverseBookmarks),
             PaletteAction::CopyBookmarks => self.update(Message::CopyBookmarkedLines),
             PaletteAction::DeleteBookmarks => self.update(Message::DeleteBookmarkedLines),
             PaletteAction::KeepOnlyBookmarks => self.update(Message::KeepOnlyBookmarkedLines),
             PaletteAction::ToggleWhitespace => self.update(Message::ToggleWhitespace),
+            PaletteAction::ToggleEol => self.update(Message::ToggleEolSymbols),
+            PaletteAction::ToggleAlwaysOnTop => self.update(Message::ToggleAlwaysOnTop),
+            PaletteAction::ToggleFullscreen => self.update(Message::ToggleFullscreen),
+            PaletteAction::ToggleDistractionFree => self.update(Message::ToggleDistractionFree),
+            PaletteAction::ToggleTail => self.update(Message::ToggleTailMonitoring),
+            PaletteAction::ShowSummary => self.update(Message::ShowSummary),
             PaletteAction::ToggleTheme => self.update(Message::ToggleTheme),
             PaletteAction::ZoomIn => self.update(Message::ZoomStep(1)),
             PaletteAction::ZoomOut => self.update(Message::ZoomStep(-1)),
@@ -900,176 +1290,265 @@ impl ZpadApp {
 
     fn filtered_palette_commands(&self) -> Vec<PaletteCommand> {
         let mut cmds = vec![
-            PaletteCommand {
-                label: "File: New Tab".into(),
-                shortcut: "Ctrl+N".into(),
-                action: PaletteAction::NewTab,
-            },
-            PaletteCommand {
-                label: "File: Open...".into(),
-                shortcut: "Ctrl+O".into(),
-                action: PaletteAction::OpenFile,
-            },
-            PaletteCommand {
-                label: "File: Save".into(),
-                shortcut: "Ctrl+S".into(),
-                action: PaletteAction::Save,
-            },
-            PaletteCommand {
-                label: "File: Save As...".into(),
-                shortcut: "Ctrl+Alt+S".into(),
-                action: PaletteAction::SaveAs,
-            },
-            PaletteCommand {
-                label: "File: Save All".into(),
-                shortcut: "Ctrl+Shift+S".into(),
-                action: PaletteAction::SaveAll,
-            },
-            PaletteCommand {
-                label: "Search: Find".into(),
-                shortcut: "Ctrl+F".into(),
-                action: PaletteAction::Find,
-            },
-            PaletteCommand {
-                label: "Search: Replace".into(),
-                shortcut: "Ctrl+H".into(),
-                action: PaletteAction::Replace,
-            },
-            PaletteCommand {
-                label: "Search: Find All in Open Tabs".into(),
-                shortcut: "Ctrl+Shift+F".into(),
-                action: PaletteAction::FindInAllTabs,
-            },
-            PaletteCommand {
-                label: "Search: Go to Line".into(),
-                shortcut: "Ctrl+G".into(),
-                action: PaletteAction::GoToLine,
-            },
-            PaletteCommand {
-                label: "Bookmark: Toggle Current Line".into(),
-                shortcut: "Ctrl+F2".into(),
-                action: PaletteAction::ToggleBookmark,
-            },
-            PaletteCommand {
-                label: "Bookmark: Next Bookmark".into(),
-                shortcut: "F2".into(),
-                action: PaletteAction::NextBookmark,
-            },
-            PaletteCommand {
-                label: "Bookmark: Copy Bookmarked Lines".into(),
-                shortcut: String::new(),
-                action: PaletteAction::CopyBookmarks,
-            },
-            PaletteCommand {
-                label: "Bookmark: Delete Bookmarked Lines".into(),
-                shortcut: String::new(),
-                action: PaletteAction::DeleteBookmarks,
-            },
-            PaletteCommand {
-                label: "Bookmark: Keep Only Bookmarked Lines".into(),
-                shortcut: String::new(),
-                action: PaletteAction::KeepOnlyBookmarks,
-            },
-            PaletteCommand {
-                label: "View: Toggle Whitespace Markers".into(),
-                shortcut: "Alt+Z".into(),
-                action: PaletteAction::ToggleWhitespace,
-            },
-            PaletteCommand {
-                label: "View: Toggle Dark / Light Theme".into(),
-                shortcut: String::new(),
-                action: PaletteAction::ToggleTheme,
-            },
-            PaletteCommand {
-                label: "View: Zoom In / Out / Reset".into(),
-                shortcut: "Ctrl++ / Ctrl+0".into(),
-                action: PaletteAction::ZoomIn,
-            },
-            PaletteCommand {
-                label: "View: Zoom Out".into(),
-                shortcut: "Ctrl+-".into(),
-                action: PaletteAction::ZoomOut,
-            },
-            PaletteCommand {
-                label: "View: Reset Zoom (100%)".into(),
-                shortcut: "Ctrl+0".into(),
-                action: PaletteAction::ZoomReset,
-            },
-            PaletteCommand {
-                label: "Document: Cycle Line Endings (CRLF/LF/CR)".into(),
-                shortcut: String::new(),
-                action: PaletteAction::CycleEol,
-            },
-            PaletteCommand {
-                label: "Document: Cycle Encoding".into(),
-                shortcut: String::new(),
-                action: PaletteAction::CycleEncoding,
-            },
-            PaletteCommand {
-                label: "Syntax: Auto-Detect".into(),
-                shortcut: String::new(),
-                action: PaletteAction::SetAutoSyntax,
-            },
-            PaletteCommand {
-                label: "Syntax: Plain Text".into(),
-                shortcut: String::new(),
-                action: PaletteAction::SetPlainText,
-            },
-            PaletteCommand {
-                label: "Transform: Sort Lines (A–Z)".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::SortLexAsc),
-            },
-            PaletteCommand {
-                label: "Transform: Sort Lines (Numeric)".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::SortNumericAsc),
-            },
-            PaletteCommand {
-                label: "Transform: Deduplicate Lines".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::DedupLines),
-            },
-            PaletteCommand {
-                label: "Transform: Trim Whitespace".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::TrimLines),
-            },
-            PaletteCommand {
-                label: "Transform: Remove Empty Lines".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::RemoveEmptyLines),
-            },
-            PaletteCommand {
-                label: "Transform: Base64 Encode".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::Base64Encode),
-            },
-            PaletteCommand {
-                label: "Transform: Base64 Decode".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::Base64Decode),
-            },
-            PaletteCommand {
-                label: "Transform: URL Encode".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::UrlEncode),
-            },
-            PaletteCommand {
-                label: "Transform: URL Decode".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::UrlDecode),
-            },
-            PaletteCommand {
-                label: "Transform: JSON Pretty-Print".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::JsonPretty),
-            },
-            PaletteCommand {
-                label: "Transform: JSON Minify".into(),
-                shortcut: String::new(),
-                action: PaletteAction::Transform(TransformKind::JsonMinify),
-            },
+            cmd("File: New Tab", "Ctrl+N", PaletteAction::NewTab),
+            cmd("File: Open...", "Ctrl+O", PaletteAction::OpenFile),
+            cmd(
+                "File: Reload from Disk",
+                "Ctrl+R",
+                PaletteAction::ReloadFile,
+            ),
+            cmd("File: Save", "Ctrl+S", PaletteAction::Save),
+            cmd("File: Save As...", "Ctrl+Alt+S", PaletteAction::SaveAs),
+            cmd("File: Save a Copy As...", "", PaletteAction::SaveCopyAs),
+            cmd("File: Save All", "Ctrl+Shift+S", PaletteAction::SaveAll),
+            cmd(
+                "File: Reopen Closed Tab",
+                "Ctrl+Shift+T",
+                PaletteAction::ReopenClosedTab,
+            ),
+            cmd("File: Close Other Tabs", "", PaletteAction::CloseOtherTabs),
+            cmd(
+                "File: Open Containing Folder",
+                "",
+                PaletteAction::OpenContainingFolder,
+            ),
+            cmd(
+                "Edit: Toggle Line Comment",
+                "Ctrl+Q",
+                PaletteAction::ToggleComment,
+            ),
+            cmd(
+                "Edit: UPPERCASE",
+                "",
+                PaletteAction::Transform(TransformKind::CaseUpper),
+            ),
+            cmd(
+                "Edit: lowercase",
+                "",
+                PaletteAction::Transform(TransformKind::CaseLower),
+            ),
+            cmd(
+                "Edit: Title Case",
+                "",
+                PaletteAction::Transform(TransformKind::CaseTitle),
+            ),
+            cmd(
+                "Edit: Sentence case",
+                "",
+                PaletteAction::Transform(TransformKind::CaseSentence),
+            ),
+            cmd(
+                "Edit: iNVERT cASE",
+                "",
+                PaletteAction::Transform(TransformKind::CaseInvert),
+            ),
+            cmd("Search: Find", "Ctrl+F", PaletteAction::Find),
+            cmd("Search: Replace", "Ctrl+H", PaletteAction::Replace),
+            cmd(
+                "Search: Find in Files...",
+                "Ctrl+Shift+F",
+                PaletteAction::FindInFiles,
+            ),
+            cmd(
+                "Search: Find All in Open Tabs",
+                "",
+                PaletteAction::FindInAllTabs,
+            ),
+            cmd("Search: Go to Line", "Ctrl+G", PaletteAction::GoToLine),
+            cmd(
+                "Search: Go to Matching Brace",
+                "Ctrl+B",
+                PaletteAction::MatchingBrace,
+            ),
+            cmd(
+                "Bookmark: Toggle Line",
+                "Ctrl+F2",
+                PaletteAction::ToggleBookmark,
+            ),
+            cmd("Bookmark: Next Bookmark", "F2", PaletteAction::NextBookmark),
+            cmd(
+                "Bookmark: Inverse Bookmarks",
+                "",
+                PaletteAction::InverseBookmarks,
+            ),
+            cmd(
+                "Bookmark: Copy Bookmarked Lines",
+                "",
+                PaletteAction::CopyBookmarks,
+            ),
+            cmd(
+                "Bookmark: Delete Bookmarked Lines",
+                "",
+                PaletteAction::DeleteBookmarks,
+            ),
+            cmd(
+                "Bookmark: Keep Only Bookmarked Lines",
+                "",
+                PaletteAction::KeepOnlyBookmarks,
+            ),
+            cmd(
+                "View: Toggle Whitespace Markers",
+                "Alt+Z",
+                PaletteAction::ToggleWhitespace,
+            ),
+            cmd(
+                "View: Toggle End-of-Line Symbols",
+                "",
+                PaletteAction::ToggleEol,
+            ),
+            cmd("View: Always on Top", "", PaletteAction::ToggleAlwaysOnTop),
+            cmd(
+                "View: Toggle Full Screen",
+                "F11",
+                PaletteAction::ToggleFullscreen,
+            ),
+            cmd(
+                "View: Distraction-Free / Post-It Mode",
+                "F12",
+                PaletteAction::ToggleDistractionFree,
+            ),
+            cmd("View: Monitoring (Tail -f)", "", PaletteAction::ToggleTail),
+            cmd("View: Document Summary", "", PaletteAction::ShowSummary),
+            cmd(
+                "View: Toggle Dark / Light Theme",
+                "",
+                PaletteAction::ToggleTheme,
+            ),
+            cmd("View: Zoom In", "Ctrl++", PaletteAction::ZoomIn),
+            cmd("View: Zoom Out", "Ctrl+-", PaletteAction::ZoomOut),
+            cmd(
+                "View: Reset Zoom (100%)",
+                "Ctrl+0",
+                PaletteAction::ZoomReset,
+            ),
+            cmd(
+                "Document: Cycle Line Endings (CRLF/LF/CR)",
+                "",
+                PaletteAction::CycleEol,
+            ),
+            cmd("Document: Cycle Encoding", "", PaletteAction::CycleEncoding),
+            cmd("Syntax: Auto-Detect", "", PaletteAction::SetAutoSyntax),
+            cmd("Syntax: Plain Text", "", PaletteAction::SetPlainText),
+            cmd(
+                "Tools: Sort Lines (A–Z)",
+                "",
+                PaletteAction::Transform(TransformKind::SortLexAsc),
+            ),
+            cmd(
+                "Tools: Sort Lines (Z–A)",
+                "",
+                PaletteAction::Transform(TransformKind::SortLexDesc),
+            ),
+            cmd(
+                "Tools: Sort Lines (Case-Insensitive)",
+                "",
+                PaletteAction::Transform(TransformKind::SortCaseInsensitive),
+            ),
+            cmd(
+                "Tools: Sort Lines (Numeric Asc)",
+                "",
+                PaletteAction::Transform(TransformKind::SortNumericAsc),
+            ),
+            cmd(
+                "Tools: Sort Lines (Numeric Desc)",
+                "",
+                PaletteAction::Transform(TransformKind::SortNumericDesc),
+            ),
+            cmd(
+                "Tools: Sort Lines (By Length)",
+                "",
+                PaletteAction::Transform(TransformKind::SortLengthAsc),
+            ),
+            cmd(
+                "Tools: Reverse Lines",
+                "",
+                PaletteAction::Transform(TransformKind::ReverseLines),
+            ),
+            cmd(
+                "Tools: Deduplicate Lines",
+                "",
+                PaletteAction::Transform(TransformKind::DedupLines),
+            ),
+            cmd(
+                "Tools: Remove Consecutive Duplicates",
+                "",
+                PaletteAction::Transform(TransformKind::DedupConsecutive),
+            ),
+            cmd(
+                "Tools: Trim Whitespace",
+                "",
+                PaletteAction::Transform(TransformKind::TrimLines),
+            ),
+            cmd(
+                "Tools: Remove Empty Lines",
+                "",
+                PaletteAction::Transform(TransformKind::RemoveEmptyLines),
+            ),
+            cmd(
+                "Tools: EOL to Space",
+                "",
+                PaletteAction::Transform(TransformKind::EolToSpace),
+            ),
+            cmd(
+                "Tools: Tabs to Spaces",
+                "",
+                PaletteAction::Transform(TransformKind::TabsToSpaces),
+            ),
+            cmd(
+                "Tools: Leading Spaces to Tabs",
+                "",
+                PaletteAction::Transform(TransformKind::SpacesToTabs),
+            ),
+            cmd(
+                "Tools: Base64 Encode",
+                "",
+                PaletteAction::Transform(TransformKind::Base64Encode),
+            ),
+            cmd(
+                "Tools: Base64 Decode",
+                "",
+                PaletteAction::Transform(TransformKind::Base64Decode),
+            ),
+            cmd(
+                "Tools: URL Encode",
+                "",
+                PaletteAction::Transform(TransformKind::UrlEncode),
+            ),
+            cmd(
+                "Tools: URL Decode",
+                "",
+                PaletteAction::Transform(TransformKind::UrlDecode),
+            ),
+            cmd(
+                "Tools: ASCII to Hex",
+                "",
+                PaletteAction::Transform(TransformKind::AsciiToHex),
+            ),
+            cmd(
+                "Tools: Hex to ASCII",
+                "",
+                PaletteAction::Transform(TransformKind::HexToAscii),
+            ),
+            cmd(
+                "Tools: JSON Pretty-Print",
+                "",
+                PaletteAction::Transform(TransformKind::JsonPretty),
+            ),
+            cmd(
+                "Tools: JSON Minify",
+                "",
+                PaletteAction::Transform(TransformKind::JsonMinify),
+            ),
+            cmd(
+                "Tools: XML Pretty-Print",
+                "",
+                PaletteAction::Transform(TransformKind::XmlPretty),
+            ),
+            cmd(
+                "Tools: XML Minify",
+                "",
+                PaletteAction::Transform(TransformKind::XmlMinify),
+            ),
         ];
 
         for lang in [
@@ -1083,24 +1562,24 @@ impl ZpadApp {
             "XML",
             "CSS",
         ] {
-            cmds.push(PaletteCommand {
-                label: format!("Syntax: {lang}"),
-                shortcut: String::new(),
-                action: PaletteAction::SetLanguage(lang.to_owned()),
-            });
+            cmds.push(cmd(
+                format!("Syntax: {lang}"),
+                "",
+                PaletteAction::SetLanguage(lang.to_owned()),
+            ));
         }
         for (i, doc) in self.tabs.iter().enumerate() {
-            cmds.push(PaletteCommand {
-                label: format!("Tab: Switch to {}", doc.title()),
-                shortcut: String::new(),
-                action: PaletteAction::SwitchTab(i),
-            });
+            cmds.push(cmd(
+                format!("Tab: Switch to {}", doc.title()),
+                "",
+                PaletteAction::SwitchTab(i),
+            ));
             if i != self.active_tab {
-                cmds.push(PaletteCommand {
-                    label: format!("Compare: Diff Active Tab with {}", doc.title()),
-                    shortcut: String::new(),
-                    action: PaletteAction::CompareTab(i),
-                });
+                cmds.push(cmd(
+                    format!("Compare: Diff Active Tab with {}", doc.title()),
+                    "",
+                    PaletteAction::CompareTab(i),
+                ));
             }
         }
 
@@ -1114,6 +1593,10 @@ impl ZpadApp {
     }
 
     fn handle_editor_event(&mut self, ev: EditorEvent) -> Task<Message> {
+        let lang_prefix = comment_prefix_for(
+            &self.tab_languages[self.active_tab],
+            self.tabs[self.active_tab].path(),
+        );
         let doc = &mut self.tabs[self.active_tab];
         match ev {
             EditorEvent::Focus => {
@@ -1189,6 +1672,17 @@ impl ZpadApp {
                 doc.move_current_line(down);
                 self.after_doc_edit();
             }
+            EditorEvent::ToggleLineComment => {
+                doc.toggle_line_comment(lang_prefix);
+                self.after_doc_edit();
+            }
+            EditorEvent::GotoMatchingBrace => {
+                if let Some(target) = doc.matching_brace_byte() {
+                    doc.set_cursor_byte(target, false);
+                } else {
+                    self.status_notice = Some(("No matching brace under cursor".to_owned(), false));
+                }
+            }
             EditorEvent::Undo => {
                 if doc.undo() {
                     self.after_doc_edit();
@@ -1248,202 +1742,41 @@ impl ZpadApp {
         let active_doc = &self.tabs[self.active_tab];
         let active_lang = &self.tab_languages[self.active_tab];
 
-        // 1. Custom Integrated Windows Title Bar (34 px)
-        let menus = row![
-            menu_btn("File", MenuKind::File, self.open_menu, p),
-            menu_btn("Edit", MenuKind::Edit, self.open_menu, p),
-            menu_btn("Search", MenuKind::Search, self.open_menu, p),
-            menu_btn("View", MenuKind::View, self.open_menu, p),
-            menu_btn("Tools", MenuKind::Tools, self.open_menu, p),
-            menu_btn("Compare", MenuKind::Compare, self.open_menu, p),
-        ]
-        .spacing(1)
-        .align_y(Alignment::Center);
+        let mut main_col = column![];
 
-        let drag_title = mouse_area(
-            container(
-                text(self.title())
-                    .size(metrics::CAPTION_FONT_SIZE)
-                    .color(p.text_secondary),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-        )
-        .on_press(Message::TitleBarPressed);
-
-        let window_controls = row![
-            button(
-                container(chrome_icon(
-                    ChromeIconKind::Minimize,
-                    p.text_secondary,
-                    12.0,
-                    12.0,
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .width(Length::Fixed(46.0))
-            .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
-            .style(window_control_style(p, false))
-            .on_press(Message::MinimizeWindow),
-            button(
-                container(chrome_icon(
-                    ChromeIconKind::Maximize,
-                    p.text_secondary,
-                    12.0,
-                    12.0,
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .width(Length::Fixed(46.0))
-            .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
-            .style(window_control_style(p, false))
-            .on_press(Message::ToggleMaximizeWindow),
-            button(
-                container(chrome_icon(
-                    ChromeIconKind::Close,
-                    p.text_primary,
-                    12.0,
-                    12.0
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-            )
-            .padding(0)
-            .width(Length::Fixed(46.0))
-            .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
-            .style(window_control_style(p, true))
-            .on_press(Message::CloseWindow),
-        ]
-        .align_y(Alignment::Center);
-
-        let title_bar = container(
-            row![
-                row![
-                    image(self.emblem_handle.clone())
-                        .width(Length::Fixed(18.0))
-                        .height(Length::Fixed(18.0)),
-                    menus,
-                ]
-                .spacing(8)
-                .padding(Padding::from([0, 10]))
-                .align_y(Alignment::Center),
-                drag_title,
-                window_controls,
+        if !self.distraction_free {
+            // 1. Custom Integrated Windows Title Bar (34 px)
+            let menus = row![
+                menu_btn("File", MenuKind::File, self.open_menu, p),
+                menu_btn("Edit", MenuKind::Edit, self.open_menu, p),
+                menu_btn("Search", MenuKind::Search, self.open_menu, p),
+                menu_btn("View", MenuKind::View, self.open_menu, p),
+                menu_btn("Tools", MenuKind::Tools, self.open_menu, p),
+                menu_btn("Compare", MenuKind::Compare, self.open_menu, p),
             ]
-            .align_y(Alignment::Center),
-        )
-        .height(metrics::TITLE_BAR_HEIGHT)
-        .width(Length::Fill)
-        .style(chrome_bar_style(p));
+            .spacing(1)
+            .align_y(Alignment::Center);
 
-        // 2. Seamless Tab Strip (32 px): active tab melts into `bg.canvas` (no bottom rule!)
-        let mut tab_strip = row![].spacing(0).align_y(Alignment::End);
-        for (idx, doc) in self.tabs.iter().enumerate() {
-            let is_active = idx == self.active_tab;
-
-            let dirty_dot: Element<'_, Message> = if doc.is_dirty() {
-                container(container(space().width(6.0).height(6.0)).style(move |_| {
-                    container::Style {
-                        background: Some(iced::Background::Color(p.status_dirty)),
-                        border: iced::Border {
-                            radius: iced::border::Radius::from(3.0),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                }))
-                .width(Length::Fixed(10.0))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
-            } else {
-                space().width(4.0).into()
-            };
-
-            let close_tab_btn = button(
-                container(chrome_icon(
-                    ChromeIconKind::TabClose,
-                    if is_active {
-                        p.text_secondary
-                    } else {
-                        p.text_muted
-                    },
-                    14.0,
-                    14.0,
-                ))
+            let drag_title = mouse_area(
+                container(
+                    text(self.title())
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.text_secondary),
+                )
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
             )
-            .padding(0)
-            .width(Length::Fixed(18.0))
-            .height(Length::Fixed(18.0))
-            .style(ghost_button_style(p))
-            .on_press(Message::CloseTab(idx));
+            .on_press(Message::TitleBarPressed);
 
-            let tab_btn = button(
-                row![
-                    text(doc.title()).size(metrics::UI_FONT_SIZE),
-                    dirty_dot,
-                    close_tab_btn,
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([0, 10])
-            .height(Length::Fixed(if is_active {
-                metrics::TAB_BAR_HEIGHT - 2.0
-            } else {
-                metrics::TAB_BAR_HEIGHT - 1.0
-            }))
-            .style(tab_button_style(p, is_active))
-            .on_press(Message::SelectTab(idx));
-
-            let cell: Element<'_, Message> = if is_active {
-                column![
-                    container(space().width(Length::Fill).height(2.0)).style(accent_rule_style(p)),
-                    tab_btn,
-                ]
-                .into()
-            } else {
-                column![
-                    tab_btn,
-                    container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
-                ]
-                .into()
-            };
-
-            tab_strip = tab_strip.push(cell);
-            if !is_active {
-                tab_strip = tab_strip.push(column![
-                    container(space().width(1.0).height(metrics::TAB_BAR_HEIGHT - 1.0))
-                        .style(chrome_bar_style(p)),
-                    container(space().width(1.0).height(1.0)).style(divider_style(p)),
-                ]);
-            }
-        }
-
-        let new_tab_cell = column![
-            container(
+            let window_controls = row![
                 button(
                     container(chrome_icon(
-                        ChromeIconKind::Plus,
+                        ChromeIconKind::Minimize,
                         p.text_secondary,
-                        14.0,
-                        14.0
+                        12.0,
+                        12.0,
                     ))
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1451,40 +1784,205 @@ impl ZpadApp {
                     .align_y(Alignment::Center),
                 )
                 .padding(0)
-                .width(Length::Fixed(26.0))
-                .height(Length::Fixed(26.0))
-                .style(ghost_button_style(p))
-                .on_press(Message::NewTab),
-            )
-            .padding([2, 6])
-            .height(Length::Fixed(metrics::TAB_BAR_HEIGHT - 1.0))
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .style(chrome_bar_style(p)),
-            container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
-        ]
-        .width(Length::Fill);
-
-        let tab_bar = container(
-            row![
-                scrollable(tab_strip).direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::hidden(),
-                )),
-                new_tab_cell,
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
+                .style(window_control_style(p, false))
+                .on_press(Message::MinimizeWindow),
+                button(
+                    container(chrome_icon(
+                        ChromeIconKind::Maximize,
+                        p.text_secondary,
+                        12.0,
+                        12.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
+                .style(window_control_style(p, false))
+                .on_press(Message::ToggleMaximizeWindow),
+                button(
+                    container(chrome_icon(
+                        ChromeIconKind::Close,
+                        p.text_primary,
+                        12.0,
+                        12.0
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(46.0))
+                .height(Length::Fixed(metrics::TITLE_BAR_HEIGHT))
+                .style(window_control_style(p, true))
+                .on_press(Message::CloseWindow),
             ]
-            .align_y(Alignment::End),
-        )
-        .height(metrics::TAB_BAR_HEIGHT)
-        .width(Length::Fill)
-        .style(chrome_bar_style(p));
+            .align_y(Alignment::Center);
 
-        let mut main_col = column![
-            title_bar,
-            container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
-            tab_bar,
-        ];
+            let title_bar = container(
+                row![
+                    row![
+                        image(self.emblem_handle.clone())
+                            .width(Length::Fixed(18.0))
+                            .height(Length::Fixed(18.0)),
+                        menus,
+                    ]
+                    .spacing(8)
+                    .padding(Padding::from([0, 10]))
+                    .align_y(Alignment::Center),
+                    drag_title,
+                    window_controls,
+                ]
+                .align_y(Alignment::Center),
+            )
+            .height(metrics::TITLE_BAR_HEIGHT)
+            .width(Length::Fill)
+            .style(chrome_bar_style(p));
 
-        // 3. Optional Slim Find/Replace or Go-To-Line Strip
+            // 2. Seamless Tab Strip (32 px)
+            let mut tab_strip = row![].spacing(0).align_y(Alignment::End);
+            for (idx, doc) in self.tabs.iter().enumerate() {
+                let is_active = idx == self.active_tab;
+
+                let dirty_dot: Element<'_, Message> = if doc.is_dirty() {
+                    container(container(space().width(6.0).height(6.0)).style(move |_| {
+                        container::Style {
+                            background: Some(iced::Background::Color(p.status_dirty)),
+                            border: iced::Border {
+                                radius: iced::border::Radius::from(3.0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }))
+                    .width(Length::Fixed(10.0))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    space().width(4.0).into()
+                };
+
+                let close_tab_btn = button(
+                    container(chrome_icon(
+                        ChromeIconKind::TabClose,
+                        if is_active {
+                            p.text_secondary
+                        } else {
+                            p.text_muted
+                        },
+                        14.0,
+                        14.0,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+                )
+                .padding(0)
+                .width(Length::Fixed(18.0))
+                .height(Length::Fixed(18.0))
+                .style(ghost_button_style(p))
+                .on_press(Message::CloseTab(idx));
+
+                let tab_btn = button(
+                    row![
+                        text(doc.title()).size(metrics::UI_FONT_SIZE),
+                        dirty_dot,
+                        close_tab_btn,
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([0, 10])
+                .height(Length::Fixed(if is_active {
+                    metrics::TAB_BAR_HEIGHT - 2.0
+                } else {
+                    metrics::TAB_BAR_HEIGHT - 1.0
+                }))
+                .style(tab_button_style(p, is_active))
+                .on_press(Message::SelectTab(idx));
+
+                let cell: Element<'_, Message> = if is_active {
+                    column![
+                        container(space().width(Length::Fill).height(2.0))
+                            .style(accent_rule_style(p)),
+                        tab_btn,
+                    ]
+                    .into()
+                } else {
+                    column![
+                        tab_btn,
+                        container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+                    ]
+                    .into()
+                };
+
+                tab_strip = tab_strip.push(cell);
+                if !is_active {
+                    tab_strip = tab_strip.push(column![
+                        container(space().width(1.0).height(metrics::TAB_BAR_HEIGHT - 1.0))
+                            .style(chrome_bar_style(p)),
+                        container(space().width(1.0).height(1.0)).style(divider_style(p)),
+                    ]);
+                }
+            }
+
+            let new_tab_cell = column![
+                container(
+                    button(
+                        container(chrome_icon(
+                            ChromeIconKind::Plus,
+                            p.text_secondary,
+                            14.0,
+                            14.0
+                        ))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(0)
+                    .width(Length::Fixed(26.0))
+                    .height(Length::Fixed(26.0))
+                    .style(ghost_button_style(p))
+                    .on_press(Message::NewTab),
+                )
+                .padding([2, 6])
+                .height(Length::Fixed(metrics::TAB_BAR_HEIGHT - 1.0))
+                .width(Length::Fill)
+                .align_y(Alignment::Center)
+                .style(chrome_bar_style(p)),
+                container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+            ]
+            .width(Length::Fill);
+
+            let tab_bar = container(
+                row![
+                    scrollable(tab_strip).direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    )),
+                    new_tab_cell,
+                ]
+                .align_y(Alignment::End),
+            )
+            .height(metrics::TAB_BAR_HEIGHT)
+            .width(Length::Fill)
+            .style(chrome_bar_style(p));
+
+            main_col = main_col
+                .push(title_bar)
+                .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)))
+                .push(tab_bar);
+        }
+
+        // 3. Optional Slim Find / Replace / Find-in-Files / Go-To-Line Strip
         if self.show_find {
             let match_badge = if self.find_query.is_empty() {
                 "0 matches".to_owned()
@@ -1498,10 +1996,14 @@ impl ZpadApp {
                 text_input("Find...", &self.find_query)
                     .id(self.find_input_id.clone())
                     .on_input(Message::FindQueryChanged)
-                    .on_submit(Message::FindNext)
+                    .on_submit(if self.show_find_in_files {
+                        Message::RunFindInFiles
+                    } else {
+                        Message::FindNext
+                    })
                     .size(metrics::UI_FONT_SIZE)
                     .padding([4, 8])
-                    .width(Length::Fixed(240.0))
+                    .width(Length::Fixed(230.0))
                     .style(input_style(p)),
                 button(text("Aa").size(metrics::CAPTION_FONT_SIZE))
                     .padding([4, 8])
@@ -1523,10 +2025,14 @@ impl ZpadApp {
                     .padding([4, 8])
                     .style(subtle_button_style(p, false))
                     .on_press(Message::FindNext),
-                button(text("Find All Tabs").size(metrics::CAPTION_FONT_SIZE))
+                button(text("All Tabs").size(metrics::CAPTION_FONT_SIZE))
                     .padding([4, 9])
-                    .style(subtle_button_style(p, self.show_results_panel))
+                    .style(subtle_button_style(p, false))
                     .on_press(Message::FindAllInOpenTabs),
+                button(text("In Files").size(metrics::CAPTION_FONT_SIZE))
+                    .padding([4, 9])
+                    .style(subtle_button_style(p, self.show_find_in_files))
+                    .on_press(Message::OpenFindInFilesBar),
                 text(match_badge)
                     .size(metrics::CAPTION_FONT_SIZE)
                     .color(p.text_secondary),
@@ -1556,7 +2062,7 @@ impl ZpadApp {
                         .on_submit(Message::ReplaceOne)
                         .size(metrics::UI_FONT_SIZE)
                         .padding([4, 8])
-                        .width(Length::Fixed(240.0))
+                        .width(Length::Fixed(230.0))
                         .style(input_style(p)),
                     button(text("Replace").size(metrics::CAPTION_FONT_SIZE))
                         .padding([4, 10])
@@ -1570,6 +2076,35 @@ impl ZpadApp {
                 .spacing(6)
                 .align_y(Alignment::Center);
                 strip = strip.push(replace_row);
+            }
+            if self.show_find_in_files {
+                let files_row = row![
+                    text_input("Directory...", &self.find_in_files_dir)
+                        .on_input(Message::FindInFilesDirChanged)
+                        .on_submit(Message::RunFindInFiles)
+                        .size(metrics::UI_FONT_SIZE)
+                        .padding([4, 8])
+                        .width(Length::Fixed(290.0))
+                        .style(input_style(p)),
+                    button(text("Browse...").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([4, 9])
+                        .style(subtle_button_style(p, false))
+                        .on_press(Message::BrowseFindInFilesDir),
+                    text_input("Extensions (e.g. rs, toml)", &self.find_in_files_ext)
+                        .on_input(Message::FindInFilesExtChanged)
+                        .on_submit(Message::RunFindInFiles)
+                        .size(metrics::UI_FONT_SIZE)
+                        .padding([4, 8])
+                        .width(Length::Fixed(180.0))
+                        .style(input_style(p)),
+                    button(text("Search Files").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([4, 10])
+                        .style(subtle_button_style(p, true))
+                        .on_press(Message::RunFindInFiles),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                strip = strip.push(files_row);
             }
 
             main_col = main_col
@@ -1643,6 +2178,7 @@ impl ZpadApp {
                     && !self.show_find
                     && !self.show_goto,
                 self.show_whitespace,
+                self.show_eol,
                 active_lang,
                 &self.highlight_cache,
                 if self.show_find { &self.matches } else { &[] },
@@ -1660,115 +2196,126 @@ impl ZpadApp {
                 .push(self.build_results_panel(p));
         }
 
-        // 6. Rich Status Bar (24 px)
-        let pos = active_doc.cursor_position();
-        let sel_len = active_doc.selection_char_len();
-        let total_lines = active_doc.line_count();
-        let byte_label = format_bytes(active_doc.byte_len());
-        let zoom_pct =
-            ((self.font_size / metrics::DEFAULT_EDITOR_FONT_SIZE) * 100.0).round() as u32;
-        let lang_label = active_lang.label(active_doc.path());
-        let bm_count = active_doc.bookmark_count();
+        // 6. Rich Status Bar (24 px, hidden in distraction-free mode)
+        if !self.distraction_free {
+            let pos = active_doc.cursor_position();
+            let sel_len = active_doc.selection_char_len();
+            let total_lines = active_doc.line_count();
+            let byte_label = format_bytes(active_doc.byte_len());
+            let zoom_pct =
+                ((self.font_size / metrics::DEFAULT_EDITOR_FONT_SIZE) * 100.0).round() as u32;
+            let lang_label = active_lang.label(active_doc.path());
+            let bm_count = active_doc.bookmark_count();
 
-        let mut left_status = row![
-            text(format!(
-                "Ln {}, Col {}   Sel {}",
-                pos.line, pos.column, sel_len
-            ))
-            .font(Font::MONOSPACE)
-            .size(metrics::CAPTION_FONT_SIZE)
-            .color(p.text_secondary),
-            text(format!("{total_lines} lines · {byte_label}"))
+            let mut left_status = row![
+                text(format!(
+                    "Ln {}, Col {}   Sel {}",
+                    pos.line, pos.column, sel_len
+                ))
                 .font(Font::MONOSPACE)
                 .size(metrics::CAPTION_FONT_SIZE)
-                .color(p.text_muted),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center);
-
-        if bm_count > 0 {
-            left_status = left_status.push(
-                text(format!("Bookmarks: {bm_count}"))
+                .color(p.text_secondary),
+                text(format!("{total_lines} lines · {byte_label}"))
                     .font(Font::MONOSPACE)
                     .size(metrics::CAPTION_FONT_SIZE)
-                    .color(p.accent_primary),
-            );
-        }
+                    .color(p.text_muted),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center);
 
-        if active_doc.had_lossy_bytes() {
-            left_status = left_status.push(
-                text("Lossy decode")
-                    .size(metrics::CAPTION_FONT_SIZE)
-                    .color(p.status_warning),
-            );
-        }
+            if bm_count > 0 {
+                left_status = left_status.push(
+                    text(format!("Bookmarks: {bm_count}"))
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.accent_primary),
+                );
+            }
 
-        if let Some((ref msg, is_err)) = self.status_notice {
-            left_status = left_status.push(
-                button(text(msg).size(metrics::CAPTION_FONT_SIZE).color(if is_err {
-                    p.status_error
-                } else {
-                    p.status_success
-                }))
-                .padding([0, 4])
-                .style(ghost_button_style(p))
-                .on_press(Message::DismissNotice),
-            );
-        }
+            if self.tail_monitoring {
+                left_status = left_status.push(
+                    text("TAIL")
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.status_success),
+                );
+            }
 
-        let right_status = row![
-            button(text(lang_label).size(metrics::CAPTION_FONT_SIZE))
+            if active_doc.had_lossy_bytes() {
+                left_status = left_status.push(
+                    text("Lossy decode")
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.status_warning),
+                );
+            }
+
+            if let Some((ref msg, is_err)) = self.status_notice {
+                left_status = left_status.push(
+                    button(text(msg).size(metrics::CAPTION_FONT_SIZE).color(if is_err {
+                        p.status_error
+                    } else {
+                        p.status_success
+                    }))
+                    .padding([0, 4])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::DismissNotice),
+                );
+            }
+
+            let right_status = row![
+                button(text(lang_label).size(metrics::CAPTION_FONT_SIZE))
+                    .padding([1, 6])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::CycleLanguage),
+                button(
+                    text(format!("{zoom_pct}%"))
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE),
+                )
                 .padding([1, 6])
                 .style(ghost_button_style(p))
-                .on_press(Message::CycleLanguage),
-            button(
-                text(format!("{zoom_pct}%"))
-                    .font(Font::MONOSPACE)
-                    .size(metrics::CAPTION_FONT_SIZE),
-            )
-            .padding([1, 6])
-            .style(ghost_button_style(p))
-            .on_press(Message::ZoomStep(0)),
-            button(
-                text(active_doc.line_ending().label())
-                    .font(Font::MONOSPACE)
-                    .size(metrics::CAPTION_FONT_SIZE),
-            )
-            .padding([1, 6])
-            .style(ghost_button_style(p))
-            .on_press(Message::CycleLineEnding),
-            button(
-                text(active_doc.encoding().label())
-                    .font(Font::MONOSPACE)
-                    .size(metrics::CAPTION_FONT_SIZE),
-            )
-            .padding([1, 6])
-            .style(ghost_button_style(p))
-            .on_press(Message::CycleEncoding),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                .on_press(Message::ZoomStep(0)),
+                button(
+                    text(active_doc.line_ending().label())
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE),
+                )
+                .padding([1, 6])
+                .style(ghost_button_style(p))
+                .on_press(Message::CycleLineEnding),
+                button(
+                    text(active_doc.encoding().label())
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE),
+                )
+                .padding([1, 6])
+                .style(ghost_button_style(p))
+                .on_press(Message::CycleEncoding),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
 
-        let status_bar = container(
-            row![left_status, space().width(Length::Fill), right_status]
-                .padding(Padding::from([0, 12]))
-                .align_y(Alignment::Center),
-        )
-        .height(metrics::STATUS_BAR_HEIGHT)
-        .width(Length::Fill)
-        .style(chrome_bar_style(p));
+            let status_bar = container(
+                row![left_status, space().width(Length::Fill), right_status]
+                    .padding(Padding::from([0, 12]))
+                    .align_y(Alignment::Center),
+            )
+            .height(metrics::STATUS_BAR_HEIGHT)
+            .width(Length::Fill)
+            .style(chrome_bar_style(p));
 
-        let framed_ui: Element<'_, Message> = container(
-            main_col
+            main_col = main_col
                 .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)))
-                .push(status_bar),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(window_frame_style(p))
-        .into();
+                .push(status_bar);
+        }
 
-        // 7. Non-intrusive edge resize handles (never cover Close button or menu triggers)
+        let framed_ui: Element<'_, Message> = container(main_col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(window_frame_style(p))
+            .into();
+
+        // 7. Non-intrusive edge resize handles
         let resize_overlay = column![
             space().height(metrics::TITLE_BAR_HEIGHT),
             row![
@@ -1786,7 +2333,6 @@ impl ZpadApp {
                 .interaction(iced::mouse::Interaction::ResizingVertically),
         ];
 
-        // 8. Layered overlays: Dropdown menu OR Command Palette
         if let Some(menu_kind) = self.open_menu {
             let left_offset = match menu_kind {
                 MenuKind::File => 34.0,
@@ -1856,11 +2402,11 @@ impl ZpadApp {
             list = list.push(
                 button(
                     row![
-                        text(format!("{} : Ln {}", hit.tab_title, hit.line_1based))
+                        text(format!("{} : Ln {}", hit.label, hit.line_1based))
                             .font(Font::MONOSPACE)
                             .size(metrics::CAPTION_FONT_SIZE)
                             .color(p.accent_primary)
-                            .width(Length::Fixed(210.0)),
+                            .width(Length::Fixed(240.0)),
                         text(hit.preview.as_str())
                             .font(Font::MONOSPACE)
                             .size(metrics::CAPTION_FONT_SIZE)
@@ -2028,8 +2574,8 @@ impl ZpadApp {
             .spacing(6),
         )
         .padding(8)
-        .width(Length::Fixed(500.0))
-        .max_height(380.0)
+        .width(Length::Fixed(520.0))
+        .max_height(400.0)
         .style(menu_popup_style(p))
         .into()
     }
@@ -2039,12 +2585,30 @@ impl ZpadApp {
             MenuKind::File => column![
                 menu_item("New Tab", "Ctrl+N", Message::NewTab, p),
                 menu_item("Open...", "Ctrl+O", Message::OpenFileDialog, p),
+                menu_item("Reload from Disk", "Ctrl+R", Message::ReloadActiveTab, p),
                 menu_sep(p),
                 menu_item("Save", "Ctrl+S", Message::SaveActiveTab, p),
                 menu_item("Save As...", "Ctrl+Alt+S", Message::SaveActiveTabAs, p),
+                menu_item("Save a Copy As...", "", Message::SaveCopyAs, p),
                 menu_item("Save All", "Ctrl+Shift+S", Message::SaveAllTabs, p),
                 menu_sep(p),
+                menu_item(
+                    "Open Containing Folder",
+                    "",
+                    Message::OpenContainingFolder,
+                    p
+                ),
+                menu_sep(p),
                 menu_item("Close Tab", "Ctrl+W", Message::CloseTab(self.active_tab), p),
+                menu_item("Close All but Active", "", Message::CloseOtherTabs, p),
+                menu_item("Close All", "", Message::CloseAllTabs, p),
+                menu_item(
+                    "Reopen Closed Tab",
+                    "Ctrl+Shift+T",
+                    Message::ReopenClosedTab,
+                    p
+                ),
+                menu_sep(p),
                 menu_item("Exit", "Alt+F4", Message::CloseWindow, p),
             ]
             .spacing(2)
@@ -2060,46 +2624,74 @@ impl ZpadApp {
                     "Select All",
                     "Ctrl+A",
                     Message::Editor(EditorEvent::SelectAll),
-                    p,
+                    p
                 ),
                 menu_sep(p),
                 menu_item(
                     "Duplicate Line",
                     "Ctrl+D",
                     Message::Editor(EditorEvent::DuplicateLine),
-                    p,
+                    p
                 ),
                 menu_item(
                     "Delete Line",
                     "Ctrl+L",
                     Message::Editor(EditorEvent::DeleteLine),
-                    p,
+                    p
                 ),
                 menu_item(
                     "Move Line Up",
                     "Ctrl+Shift+Up",
                     Message::Editor(EditorEvent::MoveLine { down: false }),
-                    p,
+                    p
                 ),
                 menu_item(
                     "Move Line Down",
                     "Ctrl+Shift+Down",
                     Message::Editor(EditorEvent::MoveLine { down: true }),
-                    p,
+                    p
+                ),
+                menu_item(
+                    "Toggle Line Comment",
+                    "Ctrl+Q",
+                    Message::Editor(EditorEvent::ToggleLineComment),
+                    p
                 ),
                 menu_sep(p),
                 menu_item(
-                    "Indent",
-                    "Tab",
-                    Message::Editor(EditorEvent::Indent { unindent: false }),
-                    p,
+                    "UPPERCASE",
+                    "",
+                    Message::ApplyTransform(TransformKind::CaseUpper),
+                    p
                 ),
                 menu_item(
-                    "Unindent",
-                    "Shift+Tab",
-                    Message::Editor(EditorEvent::Indent { unindent: true }),
-                    p,
+                    "lowercase",
+                    "",
+                    Message::ApplyTransform(TransformKind::CaseLower),
+                    p
                 ),
+                menu_item(
+                    "Title Case",
+                    "",
+                    Message::ApplyTransform(TransformKind::CaseTitle),
+                    p
+                ),
+                menu_item(
+                    "Sentence case",
+                    "",
+                    Message::ApplyTransform(TransformKind::CaseSentence),
+                    p
+                ),
+                menu_item(
+                    "iNVERT cASE",
+                    "",
+                    Message::ApplyTransform(TransformKind::CaseInvert),
+                    p
+                ),
+                menu_sep(p),
+                menu_item("Copy Full File Path", "", Message::CopyPathInfo(0), p),
+                menu_item("Copy File Name", "", Message::CopyPathInfo(1), p),
+                menu_item("Copy Directory Path", "", Message::CopyPathInfo(2), p),
             ]
             .spacing(2)
             .into(),
@@ -2107,15 +2699,28 @@ impl ZpadApp {
                 menu_item("Find...", "Ctrl+F", Message::OpenFindBar(false), p),
                 menu_item("Replace...", "Ctrl+H", Message::OpenFindBar(true), p),
                 menu_item(
-                    "Find All in Open Tabs",
+                    "Find in Files...",
                     "Ctrl+Shift+F",
-                    Message::FindAllInOpenTabs,
-                    p,
+                    Message::OpenFindInFilesBar,
+                    p
                 ),
+                menu_item("Find All in Open Tabs", "", Message::FindAllInOpenTabs, p),
                 menu_item("Find Next", "F3", Message::FindNext, p),
                 menu_item("Find Previous", "Shift+F3", Message::FindPrev, p),
+                menu_item(
+                    "Volatile Find Next",
+                    "Ctrl+F3",
+                    Message::VolatileFind(true),
+                    p
+                ),
                 menu_sep(p),
                 menu_item("Go to Line...", "Ctrl+G", Message::OpenGoToLine, p),
+                menu_item(
+                    "Go to Matching Brace",
+                    "Ctrl+B",
+                    Message::Editor(EditorEvent::GotoMatchingBrace),
+                    p
+                ),
                 menu_sep(p),
                 menu_item("Toggle Bookmark", "Ctrl+F2", Message::ToggleBookmark, p),
                 menu_item("Next Bookmark", "F2", Message::JumpBookmark(true), p),
@@ -2123,20 +2728,22 @@ impl ZpadApp {
                     "Previous Bookmark",
                     "Shift+F2",
                     Message::JumpBookmark(false),
-                    p,
+                    p
                 ),
-                menu_item("Copy Bookmarked Lines", "", Message::CopyBookmarkedLines, p,),
+                menu_item("Inverse Bookmarks", "", Message::InverseBookmarks, p),
+                menu_item("Copy Bookmarked Lines", "", Message::CopyBookmarkedLines, p),
+                menu_item("Cut Bookmarked Lines", "", Message::CutBookmarkedLines, p),
                 menu_item(
                     "Delete Bookmarked Lines",
                     "",
                     Message::DeleteBookmarkedLines,
-                    p,
+                    p
                 ),
                 menu_item(
                     "Keep Only Bookmarked Lines",
                     "",
                     Message::KeepOnlyBookmarkedLines,
-                    p,
+                    p
                 ),
                 menu_item("Clear All Bookmarks", "", Message::ClearBookmarks, p),
             ]
@@ -2153,6 +2760,47 @@ impl ZpadApp {
                     p,
                 ),
                 menu_item(
+                    if self.always_on_top {
+                        "✓ Always on Top"
+                    } else {
+                        "Always on Top"
+                    },
+                    "",
+                    Message::ToggleAlwaysOnTop,
+                    p,
+                ),
+                menu_item(
+                    if self.is_fullscreen {
+                        "✓ Full Screen"
+                    } else {
+                        "Full Screen"
+                    },
+                    "F11",
+                    Message::ToggleFullscreen,
+                    p,
+                ),
+                menu_item(
+                    if self.distraction_free {
+                        "✓ Distraction-Free"
+                    } else {
+                        "Distraction-Free"
+                    },
+                    "F12",
+                    Message::ToggleDistractionFree,
+                    p,
+                ),
+                menu_item(
+                    if self.tail_monitoring {
+                        "✓ Monitoring (Tail -f)"
+                    } else {
+                        "Monitoring (Tail -f)"
+                    },
+                    "",
+                    Message::ToggleTailMonitoring,
+                    p,
+                ),
+                menu_sep(p),
+                menu_item(
                     if self.show_whitespace {
                         "✓ Show Whitespace"
                     } else {
@@ -2162,7 +2810,18 @@ impl ZpadApp {
                     Message::ToggleWhitespace,
                     p,
                 ),
+                menu_item(
+                    if self.show_eol {
+                        "✓ Show End of Line"
+                    } else {
+                        "Show End of Line"
+                    },
+                    "",
+                    Message::ToggleEolSymbols,
+                    p,
+                ),
                 menu_item("Cycle Syntax Language", "", Message::CycleLanguage, p),
+                menu_item("Document Summary...", "", Message::ShowSummary, p),
                 menu_item(
                     "Command Palette...",
                     "Ctrl+Shift+P",
@@ -2181,69 +2840,148 @@ impl ZpadApp {
                     "Sort Lines (A–Z)",
                     "",
                     Message::ApplyTransform(TransformKind::SortLexAsc),
-                    p,
+                    p
                 ),
                 menu_item(
-                    "Sort Lines (Numeric)",
+                    "Sort Lines (Z–A)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortLexDesc),
+                    p
+                ),
+                menu_item(
+                    "Sort Lines (Case-Insensitive)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortCaseInsensitive),
+                    p
+                ),
+                menu_item(
+                    "Sort Lines (Numeric Asc)",
                     "",
                     Message::ApplyTransform(TransformKind::SortNumericAsc),
-                    p,
+                    p
                 ),
+                menu_item(
+                    "Sort Lines (Numeric Desc)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortNumericDesc),
+                    p
+                ),
+                menu_item(
+                    "Sort Lines (By Length)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortLengthAsc),
+                    p
+                ),
+                menu_item(
+                    "Reverse Lines",
+                    "",
+                    Message::ApplyTransform(TransformKind::ReverseLines),
+                    p
+                ),
+                menu_sep(p),
                 menu_item(
                     "Deduplicate Lines",
                     "",
                     Message::ApplyTransform(TransformKind::DedupLines),
-                    p,
+                    p
+                ),
+                menu_item(
+                    "Remove Consecutive Duplicates",
+                    "",
+                    Message::ApplyTransform(TransformKind::DedupConsecutive),
+                    p
                 ),
                 menu_item(
                     "Trim Whitespace",
                     "",
                     Message::ApplyTransform(TransformKind::TrimLines),
-                    p,
+                    p
                 ),
                 menu_item(
                     "Remove Empty Lines",
                     "",
                     Message::ApplyTransform(TransformKind::RemoveEmptyLines),
-                    p,
+                    p
+                ),
+                menu_item(
+                    "EOL to Space",
+                    "",
+                    Message::ApplyTransform(TransformKind::EolToSpace),
+                    p
+                ),
+                menu_item(
+                    "Tabs to Spaces",
+                    "",
+                    Message::ApplyTransform(TransformKind::TabsToSpaces),
+                    p
+                ),
+                menu_item(
+                    "Leading Spaces to Tabs",
+                    "",
+                    Message::ApplyTransform(TransformKind::SpacesToTabs),
+                    p
                 ),
                 menu_sep(p),
                 menu_item(
                     "Base64 Encode",
                     "",
                     Message::ApplyTransform(TransformKind::Base64Encode),
-                    p,
+                    p
                 ),
                 menu_item(
                     "Base64 Decode",
                     "",
                     Message::ApplyTransform(TransformKind::Base64Decode),
-                    p,
+                    p
                 ),
                 menu_item(
                     "URL Encode",
                     "",
                     Message::ApplyTransform(TransformKind::UrlEncode),
-                    p,
+                    p
                 ),
                 menu_item(
                     "URL Decode",
                     "",
                     Message::ApplyTransform(TransformKind::UrlDecode),
-                    p,
+                    p
+                ),
+                menu_item(
+                    "ASCII → Hex",
+                    "",
+                    Message::ApplyTransform(TransformKind::AsciiToHex),
+                    p
+                ),
+                menu_item(
+                    "Hex → ASCII",
+                    "",
+                    Message::ApplyTransform(TransformKind::HexToAscii),
+                    p
                 ),
                 menu_sep(p),
                 menu_item(
                     "JSON Pretty-Print",
                     "",
                     Message::ApplyTransform(TransformKind::JsonPretty),
-                    p,
+                    p
                 ),
                 menu_item(
                     "JSON Minify",
                     "",
                     Message::ApplyTransform(TransformKind::JsonMinify),
-                    p,
+                    p
+                ),
+                menu_item(
+                    "XML Pretty-Print",
+                    "",
+                    Message::ApplyTransform(TransformKind::XmlPretty),
+                    p
+                ),
+                menu_item(
+                    "XML Minify",
+                    "",
+                    Message::ApplyTransform(TransformKind::XmlMinify),
+                    p
                 ),
             ]
             .spacing(2)
@@ -2283,9 +3021,10 @@ impl ZpadApp {
             }
         };
 
-        container(content)
+        container(scrollable(content))
             .padding(6)
-            .width(Length::Fixed(265.0))
+            .width(Length::Fixed(275.0))
+            .max_height(560.0)
             .style(menu_popup_style(p))
             .into()
     }
@@ -2297,6 +3036,7 @@ impl ZpadApp {
         self.tabs.push(Document::new_untitled(id, title));
         self.tab_languages.push(SyntaxLanguage::Auto);
         self.active_tab = self.tabs.len() - 1;
+        self.tail_monitoring = false;
         self.editor_focused = true;
         self.persist_session();
     }
@@ -2305,8 +3045,23 @@ impl ZpadApp {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
-        self.tab_languages.remove(idx);
+        let removed = self.tabs.remove(idx);
+        let lang = self.tab_languages.remove(idx);
+        if removed.byte_len() > 0 || removed.path().is_some() {
+            self.closed_tabs.push(ClosedTabSnapshot {
+                title: removed.title().to_owned(),
+                path: removed.path().map(PathBuf::from),
+                text_lf: removed.text(),
+                encoding: removed.encoding(),
+                line_ending: removed.line_ending(),
+                cursor_byte: removed.cursor_byte(),
+                language: lang,
+            });
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        self.tail_monitoring = false;
         if self.tabs.is_empty() {
             let id = fresh_tab_id(self.next_untitled_num);
             let title = format!("Untitled {}", self.next_untitled_num);
@@ -2330,6 +3085,7 @@ impl ZpadApp {
             .position(|d| d.path().is_some_and(|p| p == path))
         {
             self.active_tab = existing;
+            self.tail_monitoring = false;
             self.editor_focused = true;
             self.persist_session();
             return;
@@ -2350,6 +3106,7 @@ impl ZpadApp {
                     self.tab_languages.push(SyntaxLanguage::Auto);
                     self.active_tab = self.tabs.len() - 1;
                 }
+                self.tail_monitoring = false;
                 self.editor_focused = true;
                 self.status_notice = Some((format!("Opened {}", path.display()), false));
                 self.persist_session();
@@ -2440,9 +3197,10 @@ impl ZpadApp {
                             .chars()
                             .take(120)
                             .collect();
-                        all_hits.push(TabSearchHit {
-                            tab_idx,
-                            tab_title: doc.title().to_owned(),
+                        all_hits.push(SearchResultHit {
+                            tab_idx: Some(tab_idx),
+                            path: None,
+                            label: doc.title().to_owned(),
                             line_1based: line_idx + 1,
                             start_byte: m.start,
                             end_byte: m.end,
@@ -2458,6 +3216,46 @@ impl ZpadApp {
         }
         self.search_results = all_hits;
         self.show_results_panel = true;
+    }
+
+    fn run_find_in_files(&mut self) {
+        if self.find_query.is_empty() {
+            self.status_notice = Some(("Enter a search query first".to_owned(), true));
+            return;
+        }
+        let dir = PathBuf::from(&self.find_in_files_dir);
+        let ext = if self.find_in_files_ext.trim().is_empty() {
+            None
+        } else {
+            Some(self.find_in_files_ext.as_str())
+        };
+        match find_in_files(&dir, &self.find_query, ext, &self.search_opts, 500) {
+            Ok(hits) => {
+                self.search_results = hits
+                    .into_iter()
+                    .map(|h| {
+                        let label = h
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| h.path.display().to_string());
+                        SearchResultHit {
+                            tab_idx: None,
+                            path: Some(h.path),
+                            label,
+                            line_1based: h.line_1based,
+                            start_byte: h.start_byte,
+                            end_byte: h.end_byte,
+                            preview: h.preview,
+                        }
+                    })
+                    .collect();
+                self.show_results_panel = true;
+            }
+            Err(err) => {
+                self.status_notice = Some((err.to_string(), true));
+            }
+        }
     }
 
     fn jump_match(&mut self, forward: bool) {
@@ -2519,17 +3317,37 @@ impl ZpadApp {
         let selected = doc.selected_text();
         let src = selected.clone().unwrap_or_else(|| doc.text());
         let res: Result<String, String> = match kind {
+            TransformKind::CaseUpper => Ok(convert_case(&src, CaseMode::Upper)),
+            TransformKind::CaseLower => Ok(convert_case(&src, CaseMode::Lower)),
+            TransformKind::CaseTitle => Ok(convert_case(&src, CaseMode::Title)),
+            TransformKind::CaseSentence => Ok(convert_case(&src, CaseMode::Sentence)),
+            TransformKind::CaseInvert => Ok(convert_case(&src, CaseMode::Invert)),
             TransformKind::SortLexAsc => Ok(sort_lines(&src, SortMode::LexAsc)),
+            TransformKind::SortLexDesc => Ok(sort_lines(&src, SortMode::LexDesc)),
+            TransformKind::SortCaseInsensitive => {
+                Ok(sort_lines(&src, SortMode::CaseInsensitiveAsc))
+            }
             TransformKind::SortNumericAsc => Ok(sort_lines(&src, SortMode::NumericAsc)),
+            TransformKind::SortNumericDesc => Ok(sort_lines(&src, SortMode::NumericDesc)),
+            TransformKind::SortLengthAsc => Ok(sort_lines(&src, SortMode::LengthAsc)),
+            TransformKind::ReverseLines => Ok(reverse_lines(&src)),
             TransformKind::DedupLines => Ok(deduplicate_lines(&src)),
+            TransformKind::DedupConsecutive => Ok(deduplicate_consecutive_lines(&src)),
             TransformKind::TrimLines => Ok(trim_lines(&src, true, true)),
             TransformKind::RemoveEmptyLines => Ok(remove_empty_lines(&src, true)),
+            TransformKind::EolToSpace => Ok(eol_to_space(&src)),
+            TransformKind::TabsToSpaces => Ok(tabs_to_spaces(&src, 4)),
+            TransformKind::SpacesToTabs => Ok(leading_spaces_to_tabs(&src, 4)),
             TransformKind::Base64Encode => Ok(base64_encode(&src)),
             TransformKind::Base64Decode => base64_decode(&src).map_err(|e| e.to_string()),
             TransformKind::UrlEncode => Ok(url_encode(&src)),
             TransformKind::UrlDecode => url_decode(&src).map_err(|e| e.to_string()),
+            TransformKind::AsciiToHex => Ok(ascii_to_hex(&src)),
+            TransformKind::HexToAscii => hex_to_ascii(&src).map_err(|e| e.to_string()),
             TransformKind::JsonPretty => json_pretty(&src).map_err(|e| e.to_string()),
             TransformKind::JsonMinify => json_minify(&src).map_err(|e| e.to_string()),
+            TransformKind::XmlPretty => Ok(xml_pretty(&src)),
+            TransformKind::XmlMinify => Ok(xml_minify(&src)),
         };
 
         match res {
@@ -2558,6 +3376,56 @@ impl ZpadApp {
             self.next_untitled_num,
             self.theme_mode,
         );
+    }
+}
+
+fn cmd(
+    label: impl Into<String>,
+    shortcut: impl Into<String>,
+    action: PaletteAction,
+) -> PaletteCommand {
+    PaletteCommand {
+        label: label.into(),
+        shortcut: shortcut.into(),
+        action,
+    }
+}
+
+fn comment_prefix_for(lang: &SyntaxLanguage, path: Option<&std::path::Path>) -> &'static str {
+    let name = lang.label(path).to_lowercase();
+    if name.contains("python")
+        || name.contains("shell")
+        || name.contains("bash")
+        || name.contains("yaml")
+        || name.contains("toml")
+        || name.contains("powershell")
+    {
+        "# "
+    } else if name.contains("sql") || name.contains("lua") {
+        "-- "
+    } else {
+        "// "
+    }
+}
+
+fn open_in_file_manager(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        }
     }
 }
 

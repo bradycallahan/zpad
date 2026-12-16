@@ -9,10 +9,12 @@ use thiserror::Error;
 pub enum TransformError {
     #[error("Invalid Base64 input: {0}")]
     InvalidBase64(#[from] base64::DecodeError),
-    #[error("Decoded Base64 bytes are not valid UTF-8")]
+    #[error("Decoded bytes are not valid UTF-8")]
     InvalidUtf8,
     #[error("Invalid URL percent-encoding at byte {0}")]
     InvalidUrlEncoding(usize),
+    #[error("Invalid hex string (expected even count of hex digits)")]
+    InvalidHex,
     #[error("Invalid JSON: {0}")]
     InvalidJson(#[from] serde_json::Error),
 }
@@ -24,7 +26,116 @@ pub enum SortMode {
     LexDesc,
     CaseInsensitiveAsc,
     NumericAsc,
+    NumericDesc,
     LengthAsc,
+}
+
+/// Case transformation modes (Notepad++ `Edit -> Convert Case to`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseMode {
+    Upper,
+    Lower,
+    Title,
+    Sentence,
+    Invert,
+}
+
+/// Document statistics for Notepad++ `View -> Summary...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryStats {
+    pub lines: usize,
+    pub words: usize,
+    pub chars: usize,
+    pub chars_no_spaces: usize,
+    pub bytes: usize,
+}
+
+/// Compute summary metrics over `text`.
+pub fn summarize_text(text: &str) -> SummaryStats {
+    let lines = if text.is_empty() {
+        1
+    } else {
+        text.bytes().filter(|&b| b == b'\n').count() + 1
+    };
+    let words = text.split_whitespace().count();
+    let chars = text.chars().count();
+    let chars_no_spaces = text.chars().filter(|c| !c.is_whitespace()).count();
+    SummaryStats {
+        lines,
+        words,
+        chars,
+        chars_no_spaces,
+        bytes: text.len(),
+    }
+}
+
+/// Convert text case according to `mode`.
+pub fn convert_case(input: &str, mode: CaseMode) -> String {
+    match mode {
+        CaseMode::Upper => input.to_uppercase(),
+        CaseMode::Lower => input.to_lowercase(),
+        CaseMode::Title => {
+            let mut out = String::with_capacity(input.len());
+            let mut at_word_start = true;
+            for ch in input.chars() {
+                if ch.is_alphanumeric() {
+                    if at_word_start {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                        at_word_start = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                    at_word_start = true;
+                }
+            }
+            out
+        }
+        CaseMode::Sentence => {
+            let mut out = String::with_capacity(input.len());
+            let mut capitalize_next = true;
+            for ch in input.chars() {
+                if capitalize_next && ch.is_alphabetic() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                    capitalize_next = false;
+                } else {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                    if matches!(ch, '.' | '!' | '?' | '\n') {
+                        capitalize_next = true;
+                    } else if !ch.is_whitespace() {
+                        capitalize_next = false;
+                    }
+                }
+            }
+            out
+        }
+        CaseMode::Invert => {
+            let mut out = String::with_capacity(input.len());
+            for ch in input.chars() {
+                if ch.is_uppercase() {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                } else if ch.is_lowercase() {
+                    for uc in ch.to_uppercase() {
+                        out.push(uc);
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Sort lines while preserving the line separator style (`\n`).
@@ -38,15 +149,20 @@ pub fn sort_lines(input: &str, mode: SortMode) -> String {
         SortMode::CaseInsensitiveAsc => {
             lines.sort_unstable_by_key(|a| a.to_lowercase());
         }
-        SortMode::NumericAsc => {
+        SortMode::NumericAsc | SortMode::NumericDesc => {
             lines.sort_unstable_by(|a, b| {
                 let na = parse_leading_f64(a);
                 let nb = parse_leading_f64(b);
-                match (na, nb) {
+                let ord = match (na, nb) {
                     (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => a.cmp(b),
+                };
+                if mode == SortMode::NumericDesc {
+                    ord.reverse()
+                } else {
+                    ord
                 }
             });
         }
@@ -70,6 +186,18 @@ pub fn deduplicate_lines(input: &str) -> String {
     let mut kept = Vec::new();
     for line in input.lines() {
         if seen.insert(line) {
+            kept.push(line);
+        }
+    }
+    join_with_trailing(&kept, had_trailing_newline)
+}
+
+/// Remove consecutive duplicate lines.
+pub fn deduplicate_consecutive_lines(input: &str) -> String {
+    let had_trailing_newline = input.ends_with('\n');
+    let mut kept: Vec<&str> = Vec::new();
+    for line in input.lines() {
+        if kept.last().copied() != Some(line) {
             kept.push(line);
         }
     }
@@ -121,6 +249,70 @@ pub fn join_lines(input: &str, separator: &str) -> String {
     lines.join(separator)
 }
 
+/// Split lines wherever `delimiter` occurs.
+pub fn split_lines(input: &str, delimiter: &str) -> String {
+    if delimiter.is_empty() {
+        return input.to_owned();
+    }
+    input.replace(delimiter, "\n")
+}
+
+/// Replace all EOL sequences with spaces (Notepad++ `Blank Operations -> EOL to Space`).
+pub fn eol_to_space(input: &str) -> String {
+    join_lines(input, " ")
+}
+
+/// Convert tabs to `tab_width` spaces respecting column alignment.
+pub fn tabs_to_spaces(input: &str, tab_width: usize) -> String {
+    let tw = tab_width.max(1);
+    let mut out = String::with_capacity(input.len());
+    let mut col = 0usize;
+    for ch in input.chars() {
+        if ch == '\t' {
+            let n = tw - (col % tw);
+            for _ in 0..n {
+                out.push(' ');
+            }
+            col += n;
+        } else if ch == '\n' {
+            out.push('\n');
+            col = 0;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+/// Convert leading runs of `tab_width` spaces on each line into tabs.
+pub fn leading_spaces_to_tabs(input: &str, tab_width: usize) -> String {
+    let tw = tab_width.max(1);
+    let had_trailing = input.ends_with('\n');
+    let converted: Vec<String> = input
+        .lines()
+        .map(|line| {
+            let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+            let tabs = leading_spaces / tw;
+            let rem = leading_spaces % tw;
+            let mut s = String::with_capacity(line.len());
+            for _ in 0..tabs {
+                s.push('\t');
+            }
+            for _ in 0..rem {
+                s.push(' ');
+            }
+            s.push_str(&line[leading_spaces..]);
+            s
+        })
+        .collect();
+    let mut out = converted.join("\n");
+    if had_trailing && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
 /// Encode UTF-8 text to Base64 (standard padding).
 pub fn base64_encode(input: &str) -> String {
     BASE64.encode(input.as_bytes())
@@ -131,6 +323,34 @@ pub fn base64_decode(input: &str) -> Result<String, TransformError> {
     let cleaned: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     let bytes = BASE64.decode(cleaned.as_bytes())?;
     String::from_utf8(bytes).map_err(|_| TransformError::InvalidUtf8)
+}
+
+/// Convert UTF-8 bytes into space-separated uppercase hex bytes (`48 69`).
+pub fn ascii_to_hex(input: &str) -> String {
+    input
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Convert hex bytes (whitespace/colon/dash tolerant) back to UTF-8 text.
+pub fn hex_to_ascii(input: &str) -> Result<String, TransformError> {
+    let hex_only: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b':' && *b != b'-')
+        .collect();
+    if !hex_only.len().is_multiple_of(2) {
+        return Err(TransformError::InvalidHex);
+    }
+    let mut out = Vec::with_capacity(hex_only.len() / 2);
+    for &[hi_b, lo_b] in hex_only.as_chunks::<2>().0 {
+        let hi = from_hex(hi_b).ok_or(TransformError::InvalidHex)?;
+        let lo = from_hex(lo_b).ok_or(TransformError::InvalidHex)?;
+        out.push((hi << 4) | lo);
+    }
+    String::from_utf8(out).map_err(|_| TransformError::InvalidUtf8)
 }
 
 /// Percent-encode a string (RFC 3986 unreserved characters kept literal).
@@ -187,6 +407,115 @@ pub fn json_pretty(input: &str) -> Result<String, TransformError> {
 pub fn json_minify(input: &str) -> Result<String, TransformError> {
     let val: serde_json::Value = serde_json::from_str(input)?;
     Ok(serde_json::to_string(&val)?)
+}
+
+/// Pretty-print XML with 2-space tag indentation (pure Rust, preserves inline text).
+pub fn xml_pretty(input: &str) -> String {
+    let tokens = tokenize_xml(input);
+    let mut out = String::with_capacity(input.len() + 64);
+    let mut depth = 0usize;
+    let mut i = 0;
+
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            tok if tok.starts_with("</") => {
+                depth = depth.saturating_sub(1);
+                push_indent(&mut out, depth);
+                out.push_str(tok);
+                out.push('\n');
+                i += 1;
+            }
+            tok if tok.starts_with("<?") || tok.starts_with("<!") || tok.ends_with("/>") => {
+                push_indent(&mut out, depth);
+                out.push_str(tok);
+                out.push('\n');
+                i += 1;
+            }
+            tok if tok.starts_with('<') => {
+                // Keep `<tag>short text</tag>` compact on one line when immediately closed
+                if i + 2 < tokens.len()
+                    && !tokens[i + 1].starts_with('<')
+                    && tokens[i + 2].starts_with("</")
+                {
+                    push_indent(&mut out, depth);
+                    out.push_str(tok);
+                    out.push_str(tokens[i + 1].trim());
+                    out.push_str(&tokens[i + 2]);
+                    out.push('\n');
+                    i += 3;
+                } else {
+                    push_indent(&mut out, depth);
+                    out.push_str(tok);
+                    out.push('\n');
+                    depth += 1;
+                    i += 1;
+                }
+            }
+            text => {
+                let t = text.trim();
+                if !t.is_empty() {
+                    push_indent(&mut out, depth);
+                    out.push_str(t);
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        }
+    }
+
+    out.trim_end_matches('\n').to_owned()
+}
+
+/// Minify XML by removing inter-tag whitespace.
+pub fn xml_minify(input: &str) -> String {
+    let tokens = tokenize_xml(input);
+    let mut out = String::with_capacity(input.len());
+    for tok in tokens {
+        if tok.starts_with('<') {
+            out.push_str(&tok);
+        } else {
+            let t = tok.trim();
+            if !t.is_empty() {
+                out.push_str(t);
+            }
+        }
+    }
+    out
+}
+
+fn tokenize_xml(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                let text = &rest[..lt];
+                if !text.trim().is_empty() {
+                    tokens.push(text.to_owned());
+                }
+            }
+            let after_lt = &rest[lt..];
+            if let Some(gt) = after_lt.find('>') {
+                tokens.push(after_lt[..=gt].to_owned());
+                rest = &after_lt[gt + 1..];
+            } else {
+                tokens.push(after_lt.to_owned());
+                break;
+            }
+        } else {
+            if !rest.trim().is_empty() {
+                tokens.push(rest.to_owned());
+            }
+            break;
+        }
+    }
+    tokens
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
 }
 
 fn parse_leading_f64(s: &str) -> Option<f64> {

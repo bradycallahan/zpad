@@ -61,6 +61,8 @@ pub enum EditorEvent {
     DuplicateLine,
     DeleteLine,
     MoveLine { down: bool },
+    ToggleLineComment,
+    GotoMatchingBrace,
     Undo,
     Redo,
     SelectAll,
@@ -115,6 +117,7 @@ pub struct EditorView<'a, Message> {
     font_size: f32,
     focused: bool,
     show_whitespace: bool,
+    show_eol: bool,
     syntax_lang: &'a SyntaxLanguage,
     highlight_cache: &'a RefCell<HighlightCache>,
     matches: &'a [SearchMatch],
@@ -131,6 +134,7 @@ impl<'a, Message> EditorView<'a, Message> {
         font_size: f32,
         focused: bool,
         show_whitespace: bool,
+        show_eol: bool,
         syntax_lang: &'a SyntaxLanguage,
         highlight_cache: &'a RefCell<HighlightCache>,
         matches: &'a [SearchMatch],
@@ -144,6 +148,7 @@ impl<'a, Message> EditorView<'a, Message> {
             font_size,
             focused,
             show_whitespace,
+            show_eol,
             syntax_lang,
             highlight_cache,
             matches,
@@ -484,6 +489,16 @@ where
                         }
                         Key::Character("l") => {
                             shell.publish((self.on_event)(EditorEvent::DeleteLine));
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character("q") => {
+                            shell.publish((self.on_event)(EditorEvent::ToggleLineComment));
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Character("b") => {
+                            shell.publish((self.on_event)(EditorEvent::GotoMatchingBrace));
                             shell.capture_event();
                             return;
                         }
@@ -935,6 +950,32 @@ where
                                 text_area,
                             );
                         }
+                    }
+
+                    // End-of-line marker when Show EOL is enabled
+                    if self.show_eol && *line_idx + 1 < total_lines {
+                        let eol_label = self.doc.line_ending().label();
+                        let end_col = visual_column_of(line_str);
+                        let ex = text_origin_x + end_col as f32 * state.cell_width + 4.0;
+                        renderer.fill_text(
+                            Text {
+                                content: eol_label.to_owned(),
+                                bounds: Size::new(60.0, line_h),
+                                size: Pixels((self.font_size - 3.0).max(9.0)),
+                                line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                font: Font::MONOSPACE,
+                                align_x: text::Alignment::Left,
+                                align_y: alignment::Vertical::Center,
+                                shaping: text::Shaping::Basic,
+                                wrapping: text::Wrapping::None,
+                            },
+                            Point::new(ex, y + line_h * 0.5),
+                            Color {
+                                a: 0.48,
+                                ..p.text_muted
+                            },
+                            text_area,
+                        );
                     }
 
                     // Blinking caret

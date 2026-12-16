@@ -1,8 +1,11 @@
-//! Search and replace engine over rope buffers.
+//! Search and replace engine over rope buffers and disk directories.
 
+use crate::encoding::decode_bytes;
 use crop::Rope;
 use memchr::memmem;
 use regex::RegexBuilder;
+use std::fs;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -18,6 +21,15 @@ pub struct SearchMatch {
     pub end: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskSearchHit {
+    pub path: PathBuf,
+    pub line_1based: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub preview: String,
+}
+
 #[derive(Debug, Error)]
 pub enum SearchError {
     #[error("Invalid regular expression: {0}")]
@@ -25,9 +37,6 @@ pub enum SearchError {
 }
 
 /// Find all matches of `query` inside `rope`.
-///
-/// Uses SIMD `memchr::memmem` for literal case-sensitive queries on contiguous slices,
-/// and regex matching for regex/case-insensitive/whole-word modes.
 pub fn find_all(
     rope: &Rope,
     query: &str,
@@ -37,7 +46,6 @@ pub fn find_all(
         return Ok(Vec::new());
     }
 
-    // Fast path: literal case-sensitive line-by-line scan avoiding whole-buffer allocation
     if !opts.regex && opts.case_sensitive && !opts.whole_word && !query.contains('\n') {
         let finder = memmem::Finder::new(query.as_bytes());
         let mut matches = Vec::new();
@@ -57,6 +65,151 @@ pub fn find_all(
         return Ok(matches);
     }
 
+    let re = build_regex(query, opts)?;
+    let full = rope.to_string();
+    let matches = re
+        .find_iter(&full)
+        .map(|m| SearchMatch {
+            start: m.start(),
+            end: m.end(),
+        })
+        .collect();
+    Ok(matches)
+}
+
+/// Search files recursively under `dir`, skipping `.git`, `target`, `node_modules`, and binary files.
+pub fn find_in_files(
+    dir: &Path,
+    query: &str,
+    ext_filter: Option<&str>,
+    opts: &SearchOptions,
+    max_hits: usize,
+) -> Result<Vec<DiskSearchHit>, SearchError> {
+    if query.is_empty() || !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let re = build_regex(query, opts)?;
+    let exts: Vec<String> = ext_filter
+        .unwrap_or("")
+        .split([',', ';', ' '])
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('.')
+                .trim_start_matches("*.")
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut hits = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if hits.len() >= max_hits {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if matches!(
+                    name.as_str(),
+                    ".git" | "target" | "node_modules" | ".hg" | ".svn"
+                ) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !exts.is_empty() {
+                let matches_ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|want| want == &e.to_lowercase()));
+                if !matches_ext {
+                    continue;
+                }
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > 25 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes[..bytes.len().min(4096)].contains(&0) {
+                continue; // skip binary files
+            }
+            let decoded = decode_bytes(&bytes);
+            let mut line_start = 0usize;
+            for (line_idx, line) in decoded.text.split('\n').enumerate() {
+                for m in re.find_iter(line) {
+                    hits.push(DiskSearchHit {
+                        path: path.clone(),
+                        line_1based: line_idx + 1,
+                        start_byte: line_start + m.start(),
+                        end_byte: line_start + m.end(),
+                        preview: line.trim().chars().take(120).collect(),
+                    });
+                    if hits.len() >= max_hits {
+                        break;
+                    }
+                }
+                line_start += line.len() + 1;
+                if hits.len() >= max_hits {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+/// Extract the identifier/word around `byte_offset` (used by `Ctrl+F3` Volatile Find).
+pub fn word_at_byte(rope: &Rope, byte_offset: usize) -> Option<String> {
+    let total = rope.byte_len();
+    if total == 0 {
+        return None;
+    }
+    let line_idx = rope.line_of_byte(byte_offset.min(total));
+    let line_start = rope.byte_of_line(line_idx);
+    let line = rope.line(line_idx).to_string();
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let rel = byte_offset
+        .saturating_sub(line_start)
+        .min(bytes.len().saturating_sub(1));
+    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let probe = if is_w(bytes[rel]) {
+        rel
+    } else if rel > 0 && is_w(bytes[rel - 1]) {
+        rel - 1
+    } else {
+        return None;
+    };
+    let mut s = probe;
+    while s > 0 && is_w(bytes[s - 1]) {
+        s -= 1;
+    }
+    let mut e = probe + 1;
+    while e < bytes.len() && is_w(bytes[e]) {
+        e += 1;
+    }
+    Some(line[s..e].to_owned())
+}
+
+fn build_regex(query: &str, opts: &SearchOptions) -> Result<regex::Regex, SearchError> {
     let pattern = if opts.regex {
         if opts.whole_word {
             format!(r"\b(?:{query})\b")
@@ -72,20 +225,10 @@ pub fn find_all(
         }
     };
 
-    let re = RegexBuilder::new(&pattern)
+    Ok(RegexBuilder::new(&pattern)
         .case_insensitive(!opts.case_sensitive)
         .multi_line(true)
-        .build()?;
-
-    let full = rope.to_string();
-    let matches = re
-        .find_iter(&full)
-        .map(|m| SearchMatch {
-            start: m.start(),
-            end: m.end(),
-        })
-        .collect();
-    Ok(matches)
+        .build()?)
 }
 
 /// Find the next match at or after `from_byte` (wrapping around to index 0).

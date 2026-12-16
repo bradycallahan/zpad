@@ -1,0 +1,133 @@
+# Zpad — Notepad++ Feature Parity Inventory & Checklist
+
+> Living implementation checklist tracking every built-in Notepad++ capability against Zpad's crates (`zpad-core`, `zpad-highlight`, `zpad-session`, `zpad-ui`).
+>
+> Status legend:
+> - `[x]` Implemented & verified
+> - `[~]` Partial / baseline working, needs deeper parity
+> - `[ ]` Not yet implemented
+> - `[—]` Deliberate non-goal per [README.md](../README.md) & [AGENTS.md](../AGENTS.md)
+
+---
+
+## 1. File & Session Management
+
+- [x] **New Tab** (`Ctrl+N`)
+- [x] **Open File** (`Ctrl+O`) & CLI file arguments
+- [x] **Reload from Disk** (`File -> Reload from Disk` / `Ctrl+R`)
+- [x] **Save** (`Ctrl+S`), **Save As** (`Ctrl+Alt+S`), **Save All** (`Ctrl+Shift+S`)
+- [x] **Save a Copy As** (`File -> Save a Copy As...`)
+- [x] **Close Tab** (`Ctrl+W` / `Ctrl+F4`), **Close All**, **Close All but Active**, **Close All to Left / Right**
+- [x] **Reopen Closed Tab** (`Ctrl+Shift+T`)
+- [x] **Open Containing Folder in Explorer** (`File -> Open Containing Folder`)
+- [x] **Zero-Friction Scratchpad Persistence** (untitled & dirty tabs restore automatically across restarts via `zpad-session`)
+- [x] **Portable Mode** (`zpad.portable` / `portable.txt` next to `zpad.exe`)
+- [ ] **Recent Files History** (`File -> Recent Files` persisted in session/config)
+- [ ] **Rename / Move File on Disk** & **Move to Recycle Bin**
+- [ ] **External File Change Watcher** (non-modal prompt when an open disk file changes externally)
+- [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
+- [ ] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`, `--wait`)
+- [ ] **Print / Export HTML-RTF**
+
+---
+
+## 2. Tab Bar & Window Management
+
+- [x] **Integrated Frameless Title Bar** (`34 px`, menus + draggable title + Windows caption controls)
+- [x] **Seamless Tab Strip** (`32 px`, dirty indicators, middle/button close, horizontal scroll)
+- [x] **Cycle Tabs** (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`)
+- [x] **Always on Top** (`View -> Always on Top`)
+- [x] **Full Screen (`F11`)** & **Distraction-Free / Post-It Mode (`F12`)**
+- [ ] **Split View (Clone / Move to Other View)** — dual side-by-side independent editor panes
+- [ ] **Tab Context Menu** (right-click tab for Close Others, Copy Path, Open Folder, Move)
+- [ ] **Tab Drag Reordering & Pinning**
+
+---
+
+## 3. Core Editing, Cursors & Selections
+
+- [x] **Virtualized Rope Canvas & Dynamic Line-Number Gutter** (`EditorView` over `crop::Rope`)
+- [x] **Undo / Redo** (`Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`) with typing coalescing
+- [x] **Cut / Copy / Paste / Select All** (`Ctrl+X`, `Ctrl+C`, `Ctrl+V`, `Ctrl+A`)
+- [x] **Grapheme-Aware Navigation & Deletion** (`Ctrl+Left/Right`, `Ctrl+Backspace/Delete`)
+- [x] **Smart Home** (toggles first non-whitespace char and column 0)
+- [x] **Auto-Indent on Enter** & **Indent / Unindent** (`Tab` / `Shift+Tab`)
+- [x] **Duplicate Line / Selection (`Ctrl+D`)** & **Delete Line (`Ctrl+L`)**
+- [x] **Move Line Up / Down (`Ctrl+Shift+Up` / `Ctrl+Shift+Down`)**
+- [x] **Toggle Line Comment (`Ctrl+Q`)**
+- [x] **Copy Current File Path / File Name / Directory to Clipboard**
+- [ ] **Multi-Cursor Editing** (`Ctrl+Click`, `Ctrl+Alt+Up/Down`, `Add Next Occurrence`)
+- [ ] **Column / Block Selection Mode** (`Alt+Drag`, `Alt+Shift+Arrows`, virtual space, Column Editor `Alt+C`)
+- [ ] **Insert Date / Time** (`F5` / `Edit -> Insert`)
+
+---
+
+## 4. Case, Line & Blank Operations (`zpad-core::transforms`)
+
+- [x] **Convert Case**: `UPPERCASE`, `lowercase`, `Title Case` (Proper Case), `Sentence case`, `iNVERT cASE`
+- [x] **Sort Lines**: Lexicographical Asc/Desc, Case-Insensitive, Numeric Asc/Desc, Line Length Asc
+- [x] **Remove Duplicate Lines** (order-preserving) & **Remove Consecutive Duplicates**
+- [x] **Remove Empty Lines** & **Remove Whitespace-Only Lines**
+- [x] **Trim Leading / Trailing / Both Whitespace**
+- [x] **Reverse Lines**, **Join Lines**, **Split Lines**, **EOL to Space**
+- [x] **Tab ↔ Space Conversion** (`Tab to Space`, `Leading Space to Tab`)
+- [ ] **Natural Sort** (`1, 2, 10` ahead of `1, 10, 2`) & **Shuffle / Randomize Lines**
+
+---
+
+## 5. Search, Navigation & Bookmarks
+
+- [x] **Find (`Ctrl+F`) & Replace (`Ctrl+H`)** (`Case Aa`, `Regex .*`, `Whole Word \b`, `Replace`, `Replace All` atomic undo)
+- [x] **Find Next / Previous** (`F3` / `Shift+F3`)
+- [x] **Volatile Find Next / Previous** (`Ctrl+F3` / `Ctrl+Shift+F3` — search word/selection directly)
+- [x] **Find All in Open Tabs** (`Ctrl+Shift+F`) + **Dockable Search Results Drawer**
+- [x] **Find in Files** (directory + extension filter search feeding Search Results drawer)
+- [x] **Go to Line (`Ctrl+G`)** & **Go to Matching Brace (`Ctrl+B`)**
+- [x] **Bookmarks**: Toggle (`Ctrl+F2` / gutter click), Next/Prev (`F2` / `Shift+F2`), Clear, Copy, Cut, Delete, Keep Only Bookmarked, Inverse Bookmarks
+- [ ] **Incremental Search Bar** (`Ctrl+Alt+I`) & **Multi-Style Token Marking (`Mark All`)**
+- [ ] **Find-in-Files Replace in Files** (with backup/undo confirmation)
+
+---
+
+## 6. View, Display & Inspection
+
+- [x] **Themes**: *Zpad Slate* (Dark) & *Zpad Paper* (Light)
+- [x] **Zoom In / Out / Reset** (`Ctrl++`, `Ctrl+-`, `Ctrl+0` / `Ctrl+/`, `Ctrl+Wheel`)
+- [x] **Show Whitespace** (`·` / `→`) & **Show End of Line** (`CRLF` / `LF` markers) (`Alt+Z`)
+- [x] **Document Summary** (`Words`, `Characters`, `Non-space chars`, `Lines`, `Bytes`)
+- [x] **Command Palette (`Ctrl+Shift+P`)**
+- [ ] **Soft Word Wrap** (with visual wrap-continuation layout & cursor mapping)
+- [ ] **Code Folding** (brace/indent folding margins)
+- [ ] **Document Map** (miniature overview strip for large logs)
+- [ ] **Hex Viewer / Editor Mode** (virtualized offset + hex + ASCII pane)
+
+---
+
+## 7. Encoding, Syntax & Built-In Tools
+
+- [x] **Encoding Detection & Conversion**: `UTF-8`, `UTF-8 BOM`, `UTF-16 LE`, `UTF-16 BE`, `Windows-1252` (`encoding_rs` + `chardetng`)
+- [x] **Line Ending Detection & Conversion**: `CRLF`, `LF`, `CR`, `Mixed`
+- [x] **Viewport Syntax Highlighting**: `syntect` (`default-fancy`) across ~100+ languages with `10 MB` / `4 KB` circuit breakers
+- [x] **Base64 Encode / Decode** & **URL Percent Encode / Decode**
+- [x] **ASCII ↔ Hex Conversion**
+- [x] **JSON Pretty-Print / Minify** & **XML Pretty-Print / Minify**
+- [ ] **Cryptographic Hash Tools** (`MD5`, `SHA-1`, `SHA-256`, `SHA-512` of text/selection/file)
+- [ ] **Side-by-Side Diff Upgrades**: Character-level inline diff highlights & synchronized dual scrolling (basic side-by-side Compare is `[x]`)
+
+---
+
+## 8. Automation, Settings & Windows Shell Integration
+
+- [ ] **Macro Record / Playback / Run Multiple Times**
+- [ ] **Preferences Dialog & Persistent `config.toml`** (font family, tab width, auto-indent, backup interval)
+- [ ] **Shortcut Mapper** (view/customize bindings)
+- [ ] **Windows 11 Context Menu (`Edit with Zpad`)** (`IExplorerCommand` COM DLL + MSIX Sparse Package)
+- [ ] **Multi-GB Paged / Sparse-Index Storage Mode** (chunked `File::seek_read` + background `memchr` line index)
+
+---
+
+## 9. Explicit Non-Goals (Out of Scope)
+
+- [—] Built-in LSP client, DAP debugger, terminal multiplexer, or workspace/project tree
+- [—] Third-party plugin marketplace / arbitrary DLL runtime
+- [—] Electron / WebView / browser wrapper

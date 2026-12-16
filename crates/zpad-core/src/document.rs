@@ -255,6 +255,142 @@ impl Document {
         self.bookmarks.clear();
     }
 
+    /// Invert bookmark state across every line in the document.
+    pub fn inverse_bookmarks(&mut self) {
+        let total = self.line_count();
+        let mut next = BTreeSet::new();
+        for idx in 0..total {
+            if !self.bookmarks.contains(&idx) {
+                next.insert(idx);
+            }
+        }
+        self.bookmarks = next;
+    }
+
+    /// Reload contents from `self.path` on disk, resetting history.
+    pub fn reload_from_disk(&mut self) -> Result<bool, DocumentError> {
+        let Some(ref path) = self.path else {
+            return Ok(false);
+        };
+        let bytes = fs::read(path)?;
+        let report = decode_bytes(&bytes);
+        self.rope = Rope::from(report.text.as_str());
+        self.encoding = report.encoding;
+        self.line_ending = report.line_ending;
+        self.had_lossy_bytes = report.had_lossy_bytes;
+        self.cursor_byte = self.clamp_to_char_boundary(self.cursor_byte);
+        self.selection_anchor = None;
+        self.preferred_col = None;
+        self.bookmarks.clear();
+        self.history.clear();
+        self.revision += 1;
+        Ok(true)
+    }
+
+    /// Find matching brace `() [] {}` for the delimiter at or immediately before `cursor_byte` (`Ctrl+B`).
+    pub fn matching_brace_byte(&self) -> Option<usize> {
+        let src = self.rope.to_string();
+        let bytes = src.as_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let probe = if self.cursor_byte < bytes.len()
+            && matches!(
+                bytes[self.cursor_byte],
+                b'(' | b')' | b'[' | b']' | b'{' | b'}'
+            ) {
+            self.cursor_byte
+        } else if self.cursor_byte > 0
+            && matches!(
+                bytes[self.cursor_byte - 1],
+                b'(' | b')' | b'[' | b']' | b'{' | b'}'
+            )
+        {
+            self.cursor_byte - 1
+        } else {
+            return None;
+        };
+
+        let ch = bytes[probe];
+        let (target, forward) = match ch {
+            b'(' => (b')', true),
+            b'[' => (b']', true),
+            b'{' => (b'}', true),
+            b')' => (b'(', false),
+            b']' => (b'[', false),
+            b'}' => (b'{', false),
+            _ => return None,
+        };
+
+        let mut depth = 0isize;
+        if forward {
+            for (i, &b) in bytes.iter().enumerate().skip(probe) {
+                if b == ch {
+                    depth += 1;
+                } else if b == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+            }
+        } else {
+            for i in (0..=probe).rev() {
+                let b = bytes[i];
+                if b == ch {
+                    depth += 1;
+                } else if b == target {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Toggle line comment prefix (e.g. `// `) across current line or selected lines (`Ctrl+Q`).
+    pub fn toggle_line_comment(&mut self, prefix: &str) {
+        let (sel_start, sel_end) = self
+            .selection_range()
+            .unwrap_or((self.cursor_byte, self.cursor_byte));
+        let first_line = self.line_of_byte(sel_start);
+        let last_line = self.line_of_byte(sel_end);
+        let (block_start, _) = self.line_content_range(first_line);
+        let (_, block_end) = self.line_content_range(last_line);
+        let block = self.rope.byte_slice(block_start..block_end).to_string();
+        let trimmed_prefix = prefix.trim_end();
+        let all_commented = block
+            .split('\n')
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| l.trim_start().starts_with(trimmed_prefix));
+
+        let updated: Vec<String> = block
+            .split('\n')
+            .map(|line| {
+                if all_commented {
+                    if let Some(pos) = line.find(prefix) {
+                        format!("{}{}", &line[..pos], &line[pos + prefix.len()..])
+                    } else if let Some(pos) = line.find(trimmed_prefix) {
+                        format!("{}{}", &line[..pos], &line[pos + trimmed_prefix.len()..])
+                    } else {
+                        line.to_owned()
+                    }
+                } else if line.trim().is_empty() {
+                    line.to_owned()
+                } else {
+                    format!("{prefix}{line}")
+                }
+            })
+            .collect();
+        let joined = updated.join("\n");
+        self.apply_replace(block_start, block_end, &joined, CoalesceKind::None);
+        if first_line != last_line {
+            self.set_selection(block_start, block_start + joined.len());
+        }
+    }
+
     /// Extract all bookmarked lines joined by `\n`.
     pub fn copy_bookmarked_lines(&self) -> String {
         self.bookmarks

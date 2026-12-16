@@ -5,7 +5,8 @@ This directory captures Zpad's brand identity, design system, architecture decis
 ## Core Governance & Design Docs
 
 - **[DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)** — Brand identity, *Zpad Slate* (dark) and *Zpad Paper* (light) color tokens, typography scale, chrome density, and interaction principles.
-- **[DECISIONS.md](DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-004`) capturing stack and design choices.
+- **[DECISIONS.md](DECISIONS.md)** — Architecture Decision Records (`ADR-001`..`ADR-005`) capturing stack and design choices.
+- **[NPP_FEATURE_INVENTORY.md](NPP_FEATURE_INVENTORY.md)** — Master Notepad++ feature parity inventory and implementation checklist.
 
 ## Research Documents
 

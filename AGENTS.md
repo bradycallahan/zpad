@@ -15,6 +15,7 @@
 - [README.md](README.md) — Project brief, philosophy, and alignment directive.
 - [docs/DESIGN_SYSTEM.md](docs/DESIGN_SYSTEM.md) — **Brand Identity & Design System** (color tokens, typography, spacing, theme palettes, UX principles). All UI work must consume these tokens.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — Architecture Decision Records (ADRs) explaining stack and structural choices.
+- [docs/NPP_FEATURE_INVENTORY.md](docs/NPP_FEATURE_INVENTORY.md) — **Master Notepad++ Parity Checklist** (`[x]`/`[~]`/`[ ]`). Check off completed items here as you ship features.
 - [docs/INDEX.md](docs/INDEX.md) — Index of all architectural and ecosystem research (`docs/research/01..06`).
 - [assets/README.md](assets/README.md) — Brand palette, icon geometry, and generated `.svg` / `.ico` / `.png` assets.
 
