@@ -525,13 +525,17 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
     }
 }
 
-pub fn window_frame_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+pub fn window_frame_style(p: ZpadPalette, rounded: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.bg_canvas)),
         border: Border {
             color: p.border_subtle,
             width: 1.0,
-            radius: Radius::default(),
+            radius: if rounded {
+                Radius::from(8.0)
+            } else {
+                Radius::default()
+            },
         },
         text_color: Some(p.text_primary),
         ..Default::default()

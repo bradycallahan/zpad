@@ -57,7 +57,7 @@
 - [x] **Toggle Line Comment (`Ctrl+Q`)**
 - [x] **Copy Current File Path / File Name / Directory to Clipboard**
 - [x] **Multi-Cursor Editing** (`Ctrl+Click`, `Ctrl+Alt+Up/Down`, `Ctrl+Shift+D` Add Next Occurrence, `Escape` collapse, atomic undo/redo)
-- [~] **Column / Block Selection Mode** (`Alt+Drag` & `Alt+Shift+Arrows` rectangular block selection shipped; virtual space & Column Editor `Alt+C` pending)
+- [x] **Column / Block Selection & Column Editor (`Alt+C`)** (`Alt+Drag` & `Alt+Shift+Arrows` rectangular block selection + `Edit -> Column Editor...` text/numbered insertion shipped)
 - [x] **Insert Date / Time** (`F5` / `Edit -> Insert Date / Time`)
 
 ---

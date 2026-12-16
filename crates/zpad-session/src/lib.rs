@@ -56,6 +56,8 @@ pub struct AppConfig {
     pub show_whitespace: bool,
     pub show_eol: bool,
     pub default_line_ending: LineEnding,
+    pub window_width: f32,
+    pub window_height: f32,
     pub recent_files: Vec<PathBuf>,
 }
 
@@ -71,6 +73,8 @@ impl Default for AppConfig {
             default_line_ending: LineEnding::Crlf,
             #[cfg(not(windows))]
             default_line_ending: LineEnding::Lf,
+            window_width: 1180.0,
+            window_height: 770.0,
             recent_files: Vec::new(),
         }
     }

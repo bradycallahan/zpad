@@ -3,6 +3,7 @@
 mod editor_widget;
 mod hex_view;
 mod icons;
+mod platform;
 mod theme;
 
 use editor_widget::{EditorEvent, EditorView, MoveKind};
@@ -33,7 +34,10 @@ use zpad_core::transforms::{
     remove_empty_lines, reverse_lines, shuffle_lines, sort_lines, summarize_text, tabs_to_spaces,
     trim_lines, url_decode, url_encode, xml_minify, xml_pretty,
 };
-use zpad_core::{DiffReport, DiffTag, Document, LineEnding, SearchMatch, TextEncoding, diff_texts};
+use zpad_core::{
+    ColumnEditorMode, ColumnNumberFormat, DiffReport, DiffTag, Document, LineEnding, SearchMatch,
+    TextEncoding, diff_texts,
+};
 use zpad_highlight::{HighlightCache, SyntaxLanguage, available_languages};
 use zpad_session::{AppConfig, SessionStore};
 
@@ -59,6 +63,12 @@ fn main() -> iced::Result {
     }
 
     let icon = iced::window::icon::from_file_data(APP_ICON_PNG, None).ok();
+    let initial_cfg = SessionStore::new(SessionStore::default_root())
+        .ok()
+        .map(|s| s.load_config())
+        .unwrap_or_default();
+    let init_w = initial_cfg.window_width.clamp(660.0, 3840.0);
+    let init_h = initial_cfg.window_height.clamp(420.0, 2160.0);
 
     iced::application(ZpadApp::boot, ZpadApp::update, ZpadApp::view)
         .title(ZpadApp::title)
@@ -67,7 +77,7 @@ fn main() -> iced::Result {
         .window(window::Settings {
             icon,
             decorations: false,
-            size: Size::new(1180.0, 770.0),
+            size: Size::new(init_w, init_h),
             min_size: Some(Size::new(660.0, 420.0)),
             ..Default::default()
         })
@@ -81,7 +91,6 @@ enum MenuKind {
     Search,
     View,
     Tools,
-    Compare,
     Theme,
     Language,
     TabContext,
@@ -100,6 +109,7 @@ enum SubmenuKind {
     EncodeDecode,
     Format,
     Hashes,
+    Compare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,13 +183,17 @@ enum Message {
     ToggleMaximizeWindow,
     CloseWindow,
     ToggleMenu(MenuKind),
+    HoverMenu(MenuKind),
     OpenSubmenu(Option<SubmenuKind>),
     CloseMenu,
     WindowFocused,
+    WindowResized(Size),
+    FileDropped(PathBuf),
     IgnoreExternalChange,
     Editor(EditorEvent),
     SplitPaneEditor(bool, EditorEvent),
     InsertDateTime,
+    OpenColumnEditor,
     ToggleHexView,
     ToggleSplitView,
     FocusSplitPane(bool),
@@ -216,6 +230,14 @@ enum Message {
     SetTabWidth(usize),
     ToggleAutoIndent,
     ToggleDefaultLineEnding,
+    ColSetNumberMode(bool),
+    ColTextChanged(String),
+    ColInitialChanged(String),
+    ColStepChanged(String),
+    ColRepeatChanged(String),
+    ColToggleZeros,
+    ColToggleHex,
+    ApplyColumnEditor,
     ToggleWhitespace,
     ToggleEolSymbols,
     ToggleAlwaysOnTop,
@@ -313,6 +335,7 @@ enum PaletteAction {
     CycleEol,
     CycleEncoding,
     InsertDateTime,
+    OpenColumnEditor,
     ToggleHexView,
     ToggleSplitView,
     SetPlainText,
@@ -389,12 +412,21 @@ struct ZpadApp {
     external_change_tab: Option<usize>,
     show_settings: bool,
     show_summary: bool,
+    show_column_editor: bool,
+    col_mode_numbers: bool,
+    col_text: String,
+    col_initial: String,
+    col_step: String,
+    col_repeat: String,
+    col_leading_zeros: bool,
+    col_hex: bool,
     config: AppConfig,
     status_notice: Option<(String, bool)>,
     modifiers: keyboard::Modifiers,
     find_input_id: iced::widget::Id,
     goto_input_id: iced::widget::Id,
     palette_input_id: iced::widget::Id,
+    col_input_id: iced::widget::Id,
     emblem_handle: image::Handle,
 }
 
@@ -518,12 +550,21 @@ impl ZpadApp {
             external_change_tab: None,
             show_settings: false,
             show_summary: false,
+            show_column_editor: false,
+            col_mode_numbers: false,
+            col_text: String::new(),
+            col_initial: "1".to_owned(),
+            col_step: "1".to_owned(),
+            col_repeat: "1".to_owned(),
+            col_leading_zeros: false,
+            col_hex: false,
             config,
             status_notice: notice,
             modifiers: keyboard::Modifiers::empty(),
             find_input_id: iced::widget::Id::unique(),
             goto_input_id: iced::widget::Id::unique(),
             palette_input_id: iced::widget::Id::unique(),
+            col_input_id: iced::widget::Id::unique(),
             emblem_handle: image::Handle::from_bytes(TITLE_EMBLEM_PNG),
         };
         app.persist_session();
@@ -554,6 +595,10 @@ impl ZpadApp {
                     Some(Message::MouseWheel(delta))
                 }
                 iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused),
+                iced::Event::Window(window::Event::Resized(sz)) => Some(Message::WindowResized(sz)),
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FileDropped(path))
+                }
                 _ => None,
             }),
             Subscription::run(ipc_subscription),
@@ -569,9 +614,11 @@ impl ZpadApp {
             Message::Noop => {}
             Message::WindowIdResolved(id) => {
                 self.window_id = id;
+                return self.sync_window_chrome();
             }
             Message::TitleBarPressed => {
                 self.open_menu = None;
+                self.open_submenu = None;
                 let now = Instant::now();
                 let is_double = self
                     .last_title_click
@@ -581,7 +628,10 @@ impl ZpadApp {
                     if is_double {
                         self.last_title_click = None;
                         self.is_maximized = !self.is_maximized;
-                        return window::toggle_maximize(id);
+                        return Task::batch([
+                            window::toggle_maximize(id),
+                            self.sync_window_chrome(),
+                        ]);
                     }
                     return window::drag(id);
                 }
@@ -599,7 +649,7 @@ impl ZpadApp {
             Message::ToggleMaximizeWindow => {
                 if let Some(id) = self.window_id {
                     self.is_maximized = !self.is_maximized;
-                    return window::toggle_maximize(id);
+                    return Task::batch([window::toggle_maximize(id), self.sync_window_chrome()]);
                 }
             }
             Message::CloseWindow => {
@@ -617,6 +667,22 @@ impl ZpadApp {
                     Some(kind)
                 };
             }
+            Message::HoverMenu(kind) => {
+                if matches!(
+                    self.open_menu,
+                    Some(
+                        MenuKind::File
+                            | MenuKind::Edit
+                            | MenuKind::Search
+                            | MenuKind::View
+                            | MenuKind::Tools
+                    )
+                ) && self.open_menu != Some(kind)
+                {
+                    self.open_menu = Some(kind);
+                    self.open_submenu = None;
+                }
+            }
             Message::OpenSubmenu(sub) => {
                 if self.open_menu.is_some() {
                     self.open_submenu = sub;
@@ -632,6 +698,22 @@ impl ZpadApp {
                     let idx = self.focused_tab_idx();
                     if self.tabs[idx].has_changed_on_disk() {
                         self.external_change_tab = Some(idx);
+                    }
+                }
+            }
+            Message::WindowResized(sz) => {
+                if !self.is_maximized && !self.is_fullscreen {
+                    self.config.window_width = sz.width.clamp(660.0, 3840.0);
+                    self.config.window_height = sz.height.clamp(420.0, 2160.0);
+                    self.persist_config();
+                }
+            }
+            Message::FileDropped(path) => {
+                if path.is_file() {
+                    self.compare_view = None;
+                    self.open_path(path);
+                    if let Some(id) = self.window_id {
+                        return window::gain_focus(id);
                     }
                 }
             }
@@ -981,6 +1063,7 @@ impl ZpadApp {
                 let name = self.active_theme().name.clone();
                 self.persist_session();
                 self.status_notice = Some((format!("Theme: {name}"), false));
+                return self.sync_window_chrome();
             }
             Message::TogglePreferences => {
                 self.open_menu = None;
@@ -1005,6 +1088,73 @@ impl ZpadApp {
                     _ => LineEnding::Crlf,
                 };
                 self.persist_config();
+            }
+            Message::OpenColumnEditor => {
+                self.open_menu = None;
+                self.open_submenu = None;
+                self.show_find = false;
+                self.show_goto = false;
+                self.show_palette = false;
+                self.show_settings = false;
+                self.show_summary = false;
+                self.confirm_close_tab = None;
+                self.show_column_editor = true;
+                self.editor_focused = false;
+                return operation::focus(self.col_input_id.clone());
+            }
+            Message::ColSetNumberMode(is_num) => {
+                self.col_mode_numbers = is_num;
+            }
+            Message::ColTextChanged(val) => {
+                self.col_text = val;
+            }
+            Message::ColInitialChanged(val) => {
+                self.col_initial = val
+                    .chars()
+                    .enumerate()
+                    .filter(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+                    .map(|(_, c)| c)
+                    .collect();
+            }
+            Message::ColStepChanged(val) => {
+                self.col_step = val
+                    .chars()
+                    .enumerate()
+                    .filter(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
+                    .map(|(_, c)| c)
+                    .collect();
+            }
+            Message::ColRepeatChanged(val) => {
+                self.col_repeat = val.chars().filter(|c| c.is_ascii_digit()).collect();
+            }
+            Message::ColToggleZeros => {
+                self.col_leading_zeros = !self.col_leading_zeros;
+            }
+            Message::ColToggleHex => {
+                self.col_hex = !self.col_hex;
+            }
+            Message::ApplyColumnEditor => {
+                let mode = if self.col_mode_numbers {
+                    ColumnEditorMode::Numbers {
+                        initial: self.col_initial.parse().unwrap_or(1),
+                        step: self.col_step.parse().unwrap_or(1),
+                        repeat: self.col_repeat.parse().unwrap_or(1).max(1),
+                        leading_zeros: self.col_leading_zeros,
+                        format: if self.col_hex {
+                            ColumnNumberFormat::Hexadecimal
+                        } else {
+                            ColumnNumberFormat::Decimal
+                        },
+                    }
+                } else {
+                    ColumnEditorMode::Text(self.col_text.clone())
+                };
+                let idx = self.focused_tab_idx();
+                self.tabs[idx].apply_column_editor(&mode);
+                self.after_doc_edit();
+                self.show_column_editor = false;
+                self.editor_focused = true;
+                self.status_notice = Some(("Column edit applied".to_owned(), false));
             }
             Message::ToggleWhitespace => {
                 self.open_menu = None;
@@ -1036,14 +1186,17 @@ impl ZpadApp {
                 self.open_menu = None;
                 self.is_fullscreen = !self.is_fullscreen;
                 if let Some(id) = self.window_id {
-                    return window::set_mode(
-                        id,
-                        if self.is_fullscreen {
-                            Mode::Fullscreen
-                        } else {
-                            Mode::Windowed
-                        },
-                    );
+                    return Task::batch([
+                        window::set_mode(
+                            id,
+                            if self.is_fullscreen {
+                                Mode::Fullscreen
+                            } else {
+                                Mode::Windowed
+                            },
+                        ),
+                        self.sync_window_chrome(),
+                    ]);
                 }
             }
             Message::ToggleDistractionFree => {
@@ -1245,6 +1398,7 @@ impl ZpadApp {
                     || self.show_palette
                     || self.show_settings
                     || self.show_summary
+                    || self.show_column_editor
                     || self.confirm_close_tab.is_some()
                     || self.distraction_free;
                 self.open_menu = None;
@@ -1256,6 +1410,7 @@ impl ZpadApp {
                 self.show_palette = false;
                 self.show_settings = false;
                 self.show_summary = false;
+                self.show_column_editor = false;
                 self.confirm_close_tab = None;
                 self.distraction_free = false;
                 self.editor_focused = true;
@@ -1565,6 +1720,8 @@ impl ZpadApp {
                     } else if alt && matches!(key.as_ref(), Key::Character("z")) {
                         self.show_whitespace = !self.show_whitespace;
                         self.show_eol = self.show_whitespace;
+                    } else if alt && matches!(key.as_ref(), Key::Character("c")) {
+                        return self.update(Message::OpenColumnEditor);
                     } else if matches!(key.as_ref(), Key::Named(key::Named::F5))
                         && !ctrl
                         && !alt
@@ -1639,6 +1796,7 @@ impl ZpadApp {
             PaletteAction::CycleEol => self.update(Message::CycleLineEnding),
             PaletteAction::CycleEncoding => self.update(Message::CycleEncoding),
             PaletteAction::InsertDateTime => self.update(Message::InsertDateTime),
+            PaletteAction::OpenColumnEditor => self.update(Message::OpenColumnEditor),
             PaletteAction::ToggleHexView => self.update(Message::ToggleHexView),
             PaletteAction::ToggleSplitView => self.update(Message::ToggleSplitView),
             PaletteAction::SetPlainText => {
@@ -1689,6 +1847,11 @@ impl ZpadApp {
                 "Edit: Insert Date / Time",
                 "F5",
                 PaletteAction::InsertDateTime,
+            ),
+            cmd(
+                "Edit: Column Editor...",
+                "Alt+C",
+                PaletteAction::OpenColumnEditor,
             ),
             cmd(
                 "Edit: UPPERCASE",
@@ -2246,7 +2409,6 @@ impl ZpadApp {
                 menu_btn("Search", MenuKind::Search, self.open_menu, p),
                 menu_btn("View", MenuKind::View, self.open_menu, p),
                 menu_btn("Tools", MenuKind::Tools, self.open_menu, p),
-                menu_btn("Compare", MenuKind::Compare, self.open_menu, p),
             ]
             .spacing(1)
             .align_y(Alignment::Center);
@@ -2793,6 +2955,7 @@ impl ZpadApp {
             && !self.show_goto
             && !self.show_settings
             && !self.show_summary
+            && !self.show_column_editor
             && self.confirm_close_tab.is_none();
         if let Some(ref cmp) = self.compare_view {
             main_col = main_col.push(self.build_compare_view(cmp, p));
@@ -3066,10 +3229,11 @@ impl ZpadApp {
                 .push(status_bar);
         }
 
+        let rounded_frame = !self.is_maximized && !self.is_fullscreen;
         let framed_ui: Element<'_, Message> = container(main_col)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(window_frame_style(p))
+            .style(window_frame_style(p, rounded_frame))
             .into();
 
         // 7. Non-intrusive edge resize handles
@@ -3121,9 +3285,38 @@ impl ZpadApp {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
             stack![framed_ui, resize_overlay, backdrop, centered].into()
-        } else if let Some(menu_kind) = self.open_menu {
+        } else if self.show_column_editor {
             let backdrop = mouse_area(space().width(Length::Fill).height(Length::Fill))
-                .on_press(Message::CloseMenu);
+                .on_press(Message::CloseOverlays);
+            let card = mouse_area(self.build_column_editor_modal(p)).on_press(Message::Noop);
+            let centered = container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center);
+            stack![framed_ui, resize_overlay, backdrop, centered].into()
+        } else if let Some(menu_kind) = self.open_menu {
+            let is_top_menu = matches!(
+                menu_kind,
+                MenuKind::File
+                    | MenuKind::Edit
+                    | MenuKind::Search
+                    | MenuKind::View
+                    | MenuKind::Tools
+            );
+            let backdrop: Element<'_, Message> = if is_top_menu {
+                // Keep the 34 px title bar interactive so clicking or hovering directly across menus works in 1 action.
+                column![
+                    space().height(metrics::TITLE_BAR_HEIGHT),
+                    mouse_area(space().width(Length::Fill).height(Length::Fill))
+                        .on_press(Message::CloseMenu),
+                ]
+                .into()
+            } else {
+                mouse_area(space().width(Length::Fill).height(Length::Fill))
+                    .on_press(Message::CloseMenu)
+                    .into()
+            };
             let popup = mouse_area(self.build_menu_popup(menu_kind, p)).on_press(Message::Noop);
             let positioned: Element<'_, Message> = match menu_kind {
                 MenuKind::Theme => column![
@@ -3155,7 +3348,6 @@ impl ZpadApp {
                         MenuKind::Search => 112.0,
                         MenuKind::View => 170.0,
                         MenuKind::Tools => 214.0,
-                        MenuKind::Compare => 262.0,
                         _ => 34.0,
                     };
                     column![
@@ -3490,6 +3682,7 @@ impl ZpadApp {
                     Message::Editor(EditorEvent::AddNextOccurrence),
                     p
                 ),
+                menu_item("Column Editor...", "Alt+C", Message::OpenColumnEditor, p),
                 menu_item("Insert Date / Time", "F5", Message::InsertDateTime, p),
                 menu_sep(p),
                 menu_submenu_item(
@@ -3637,40 +3830,11 @@ impl ZpadApp {
                     self.open_submenu,
                     p,
                 ),
+                menu_sep(p),
+                menu_submenu_item("Compare", SubmenuKind::Compare, self.open_submenu, p),
             ]
             .spacing(2)
             .into(),
-            MenuKind::Compare => {
-                let mut col = column![menu_item(
-                    "Compare with File on Disk...",
-                    "",
-                    Message::CompareWithDiskFile,
-                    p,
-                )]
-                .spacing(2);
-                if self.tabs.len() > 1 {
-                    col = col.push(menu_sep(p)).push(menu_header("OPEN TABS", p));
-                    for (idx, doc) in self.tabs.iter().enumerate() {
-                        if idx != self.active_tab {
-                            col = col.push(menu_item(
-                                format!("Diff with {}", doc.title()),
-                                "",
-                                Message::StartCompareWith(idx),
-                                p,
-                            ));
-                        }
-                    }
-                }
-                if self.compare_view.is_some() {
-                    col = col.push(menu_sep(p)).push(menu_item(
-                        "Close Compare View",
-                        "",
-                        Message::CloseCompare,
-                        p,
-                    ));
-                }
-                col.into()
-            }
             MenuKind::Theme => self.build_submenu_content(SubmenuKind::ColorTheme, p),
             MenuKind::Language => self.build_submenu_content(SubmenuKind::SyntaxLanguage, p),
             MenuKind::TabContext => {
@@ -4163,6 +4327,40 @@ impl ZpadApp {
             ]
             .spacing(2)
             .into(),
+            SubmenuKind::Compare => {
+                let mut col = column![
+                    menu_header("COMPARE / DIFF", p),
+                    menu_item(
+                        "Compare with File on Disk...",
+                        "",
+                        Message::CompareWithDiskFile,
+                        p,
+                    ),
+                ]
+                .spacing(2);
+                if self.tabs.len() > 1 {
+                    col = col.push(menu_sep(p)).push(menu_header("OPEN TABS", p));
+                    for (idx, doc) in self.tabs.iter().enumerate() {
+                        if idx != self.active_tab {
+                            col = col.push(menu_item(
+                                format!("Diff with {}", doc.title()),
+                                "",
+                                Message::StartCompareWith(idx),
+                                p,
+                            ));
+                        }
+                    }
+                }
+                if self.compare_view.is_some() {
+                    col = col.push(menu_sep(p)).push(menu_item(
+                        "Close Compare View",
+                        "",
+                        Message::CloseCompare,
+                        p,
+                    ));
+                }
+                col.into()
+            }
         }
     }
 
@@ -4829,6 +5027,146 @@ impl ZpadApp {
         .into()
     }
 
+    fn build_column_editor_modal<'a>(&'a self, p: ZpadPalette) -> Element<'a, Message> {
+        let doc = &self.tabs[self.focused_tab_idx()];
+        let caret_count = doc.all_carets().len().max(1);
+
+        let mode_tabs = row![
+            button(text("Text to Insert").size(metrics::CAPTION_FONT_SIZE))
+                .padding([5, 12])
+                .style(subtle_button_style(p, !self.col_mode_numbers))
+                .on_press(Message::ColSetNumberMode(false)),
+            button(text("Number Sequence").size(metrics::CAPTION_FONT_SIZE))
+                .padding([5, 12])
+                .style(subtle_button_style(p, self.col_mode_numbers))
+                .on_press(Message::ColSetNumberMode(true)),
+            space().width(Length::Fill),
+            text(format!("{caret_count} cursor(s)"))
+                .size(metrics::CAPTION_FONT_SIZE)
+                .color(p.text_muted),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let body: Element<'a, Message> = if self.col_mode_numbers {
+            column![
+                row![
+                    text("Initial number:")
+                        .size(metrics::UI_FONT_SIZE)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(130.0)),
+                    text_input("1", &self.col_initial)
+                        .id(self.col_input_id.clone())
+                        .on_input(Message::ColInitialChanged)
+                        .on_submit(Message::ApplyColumnEditor)
+                        .size(metrics::UI_FONT_SIZE)
+                        .padding([5, 8])
+                        .style(input_style(p)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Increase by:")
+                        .size(metrics::UI_FONT_SIZE)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(130.0)),
+                    text_input("1", &self.col_step)
+                        .on_input(Message::ColStepChanged)
+                        .on_submit(Message::ApplyColumnEditor)
+                        .size(metrics::UI_FONT_SIZE)
+                        .padding([5, 8])
+                        .style(input_style(p)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Repeat:")
+                        .size(metrics::UI_FONT_SIZE)
+                        .color(p.text_secondary)
+                        .width(Length::Fixed(130.0)),
+                    text_input("1", &self.col_repeat)
+                        .on_input(Message::ColRepeatChanged)
+                        .on_submit(Message::ApplyColumnEditor)
+                        .size(metrics::UI_FONT_SIZE)
+                        .padding([5, 8])
+                        .style(input_style(p)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    button(text("Leading zeros").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([4, 10])
+                        .style(subtle_button_style(p, self.col_leading_zeros))
+                        .on_press(Message::ColToggleZeros),
+                    button(text("Hexadecimal (0xFF)").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([4, 10])
+                        .style(subtle_button_style(p, self.col_hex))
+                        .on_press(Message::ColToggleHex),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            column![
+                text("Inserts text at every cursor or selected line (Alt+Drag / Alt+Shift+Arrows for column blocks):")
+                    .size(metrics::CAPTION_FONT_SIZE)
+                    .color(p.text_secondary),
+                text_input("Text to insert across lines / cursors", &self.col_text)
+                    .id(self.col_input_id.clone())
+                    .on_input(Message::ColTextChanged)
+                    .on_submit(Message::ApplyColumnEditor)
+                    .size(metrics::UI_FONT_SIZE)
+                    .padding([6, 10])
+                    .style(input_style(p)),
+            ]
+            .spacing(8)
+            .into()
+        };
+
+        container(
+            column![
+                row![
+                    text("Column Editor")
+                        .size(metrics::UI_FONT_SIZE + 2.0)
+                        .color(p.text_primary),
+                    space().width(Length::Fill),
+                    button(chrome_icon(
+                        ChromeIconKind::TabClose,
+                        p.text_secondary,
+                        14.0,
+                        14.0,
+                    ))
+                    .padding([4, 6])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::CloseOverlays),
+                ]
+                .align_y(Alignment::Center),
+                container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+                mode_tabs,
+                body,
+                container(space().width(Length::Fill).height(1.0)).style(divider_style(p)),
+                row![
+                    space().width(Length::Fill),
+                    button(text("Cancel").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([5, 12])
+                        .style(subtle_button_style(p, false))
+                        .on_press(Message::CloseOverlays),
+                    button(text("OK").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([5, 16])
+                        .style(subtle_button_style(p, true))
+                        .on_press(Message::ApplyColumnEditor),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(18)
+        .width(Length::Fixed(430.0))
+        .style(menu_popup_style(p))
+        .into()
+    }
+
     fn apply_transform(&mut self, kind: TransformKind) -> Task<Message> {
         let idx = self.focused_tab_idx();
         let doc = &mut self.tabs[idx];
@@ -4903,6 +5241,18 @@ impl ZpadApp {
             }
         }
         Task::none()
+    }
+
+    fn sync_window_chrome(&self) -> Task<Message> {
+        let Some(id) = self.window_id else {
+            return Task::none();
+        };
+        let border = self.active_theme().palette.border_subtle;
+        let rounded = !self.is_maximized && !self.is_fullscreen;
+        window::run(id, move |w| {
+            platform::apply_window_chrome(w, border, rounded)
+        })
+        .discard()
     }
 
     fn persist_config(&self) {
@@ -4982,11 +5332,11 @@ fn menu_btn<'a>(
     open_menu: Option<MenuKind>,
     p: ZpadPalette,
 ) -> Element<'a, Message> {
-    button(text(label).size(metrics::UI_FONT_SIZE))
+    let btn = button(text(label).size(metrics::UI_FONT_SIZE))
         .padding([4, 8])
         .style(menu_trigger_style(p, open_menu == Some(kind)))
-        .on_press(Message::ToggleMenu(kind))
-        .into()
+        .on_press(Message::ToggleMenu(kind));
+    mouse_area(btn).on_enter(Message::HoverMenu(kind)).into()
 }
 
 fn menu_item<'a>(

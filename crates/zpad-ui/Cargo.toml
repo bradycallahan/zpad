@@ -20,5 +20,8 @@ zpad-core = { path = "../zpad-core" }
 zpad-highlight = { path = "../zpad-highlight" }
 zpad-session = { path = "../zpad-session" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -224,24 +224,36 @@ where
                 );
             }
             ChromeIconKind::Hex => {
-                let gap = 4.0;
-                for dy in [-gap * 0.5 - 1.5, gap * 0.5 - 0.5] {
-                    for dx in [-gap * 0.5 - 1.5, gap * 0.5 - 0.5] {
-                        renderer.fill_quad(
-                            Quad {
-                                bounds: Rectangle::new(
-                                    Point::new((cx + dx).round(), (cy + dy).round()),
-                                    Size::new(3.0, 3.0),
-                                ),
-                                border: Border {
-                                    radius: Radius::from(0.75),
-                                    ..Border::default()
-                                },
-                                ..Quad::default()
-                            },
-                            bg,
-                        );
-                    }
+                // Crisp `#` octothorpe bars
+                let h_len = 9.0;
+                let v_len = 9.0;
+                let left_bar_x = (cx - 1.8).round();
+                let right_bar_x = (cx + 1.4).round();
+                let top_bar_y = (cy - 1.8).round();
+                let bot_bar_y = (cy + 1.4).round();
+                for bx in [left_bar_x, right_bar_x] {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(bx, (cy - v_len * 0.5).round()),
+                                Size::new(1.2, v_len),
+                            ),
+                            ..Quad::default()
+                        },
+                        bg,
+                    );
+                }
+                for by in [top_bar_y, bot_bar_y] {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new((cx - h_len * 0.5).round(), by),
+                                Size::new(h_len, 1.2),
+                            ),
+                            ..Quad::default()
+                        },
+                        bg,
+                    );
                 }
             }
             _ => {}
@@ -292,69 +304,71 @@ fn rasterize_sdf_icon(kind: ChromeIconKind, px: u32, color: Color) -> image::Han
             let fy = y as f32 + 0.5;
             let d = match kind {
                 ChromeIconKind::Close => {
-                    let arm = s * 0.35;
-                    let sw = (s / 24.0) * 1.35;
+                    let arm = s * 0.34;
+                    let sw = (s / 24.0) * 0.90;
                     let d1 = sd_seg(fx, fy, half - arm, half - arm, half + arm, half + arm) - sw;
                     let d2 = sd_seg(fx, fy, half + arm, half - arm, half - arm, half + arm) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::TabClose => {
-                    let arm = s * 0.28;
-                    let sw = (s / 24.0) * 1.2;
+                    let arm = s * 0.27;
+                    let sw = (s / 24.0) * 0.85;
                     let d1 = sd_seg(fx, fy, half - arm, half - arm, half + arm, half + arm) - sw;
                     let d2 = sd_seg(fx, fy, half + arm, half - arm, half - arm, half + arm) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::Check => {
-                    let sw = (s / 24.0) * 1.35;
-                    let d1 = sd_seg(fx, fy, s * 0.22, s * 0.53, s * 0.42, s * 0.72) - sw;
-                    let d2 = sd_seg(fx, fy, s * 0.42, s * 0.72, s * 0.80, s * 0.28) - sw;
+                    let sw = (s / 24.0) * 1.05;
+                    let d1 = sd_seg(fx, fy, s * 0.22, s * 0.54, s * 0.41, s * 0.72) - sw;
+                    let d2 = sd_seg(fx, fy, s * 0.41, s * 0.72, s * 0.79, s * 0.29) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::Search => {
-                    let sw = (s / 24.0) * 1.25;
-                    let cx = s * 0.43;
-                    let cy = s * 0.43;
-                    let radius = s * 0.24;
+                    let sw = (s / 24.0) * 1.0;
+                    let cx = s * 0.42;
+                    let cy = s * 0.42;
+                    let radius = s * 0.23;
                     let ring = (((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - radius).abs() - sw;
-                    let handle = sd_seg(fx, fy, s * 0.60, s * 0.60, s * 0.83, s * 0.83) - sw;
+                    let handle = sd_seg(fx, fy, s * 0.59, s * 0.59, s * 0.82, s * 0.82) - sw;
                     ring.min(handle)
                 }
                 ChromeIconKind::ChevronUp => {
-                    let sw = (s / 24.0) * 1.3;
-                    let d1 = sd_seg(fx, fy, s * 0.25, s * 0.63, half, s * 0.35) - sw;
-                    let d2 = sd_seg(fx, fy, half, s * 0.35, s * 0.75, s * 0.63) - sw;
+                    let sw = (s / 24.0) * 1.0;
+                    let d1 = sd_seg(fx, fy, s * 0.26, s * 0.62, half, s * 0.36) - sw;
+                    let d2 = sd_seg(fx, fy, half, s * 0.36, s * 0.74, s * 0.62) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::ChevronDown => {
-                    let sw = (s / 24.0) * 1.3;
-                    let d1 = sd_seg(fx, fy, s * 0.25, s * 0.37, half, s * 0.65) - sw;
-                    let d2 = sd_seg(fx, fy, half, s * 0.65, s * 0.75, s * 0.37) - sw;
+                    let sw = (s / 24.0) * 1.0;
+                    let d1 = sd_seg(fx, fy, s * 0.26, s * 0.38, half, s * 0.64) - sw;
+                    let d2 = sd_seg(fx, fy, half, s * 0.64, s * 0.74, s * 0.38) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::ChevronRight => {
-                    let sw = (s / 24.0) * 1.3;
-                    let d1 = sd_seg(fx, fy, s * 0.37, s * 0.25, s * 0.65, half) - sw;
-                    let d2 = sd_seg(fx, fy, s * 0.65, half, s * 0.37, s * 0.75) - sw;
+                    let sw = (s / 24.0) * 1.0;
+                    let d1 = sd_seg(fx, fy, s * 0.38, s * 0.26, s * 0.64, half) - sw;
+                    let d2 = sd_seg(fx, fy, s * 0.64, half, s * 0.38, s * 0.74) - sw;
                     d1.min(d2)
                 }
                 ChromeIconKind::Palette => {
-                    let sw = (s / 24.0) * 1.15;
-                    // Sleek 4-point swatch diamond + center dot
-                    let d1 = sd_seg(fx, fy, half, s * 0.16, s * 0.84, half) - sw;
-                    let d2 = sd_seg(fx, fy, s * 0.84, half, half, s * 0.84) - sw;
-                    let d3 = sd_seg(fx, fy, half, s * 0.84, s * 0.16, half) - sw;
-                    let d4 = sd_seg(fx, fy, s * 0.16, half, half, s * 0.16) - sw;
-                    let dot = ((fx - half).powi(2) + (fy - half).powi(2)).sqrt() - s * 0.11;
-                    d1.min(d2).min(d3).min(d4).min(dot)
+                    // Clean contrast circle (half-filled theme disc)
+                    let sw = (s / 24.0) * 0.95;
+                    let radius = s * 0.34;
+                    let dist = ((fx - half).powi(2) + (fy - half).powi(2)).sqrt();
+                    let ring = (dist - radius).abs() - sw;
+                    if fx >= half {
+                        ring.min(dist - radius)
+                    } else {
+                        ring
+                    }
                 }
                 ChromeIconKind::Bookmark => {
                     // Clean bookmark outline ribbon
-                    let sw = (s / 24.0) * 1.15;
-                    let left = s * 0.28;
-                    let right = s * 0.72;
-                    let top = s * 0.17;
-                    let bot = s * 0.83;
+                    let sw = (s / 24.0) * 0.95;
+                    let left = s * 0.29;
+                    let right = s * 0.71;
+                    let top = s * 0.18;
+                    let bot = s * 0.82;
                     let notch = s * 0.64;
                     let t = sd_seg(fx, fy, left, top, right, top) - sw;
                     let l = sd_seg(fx, fy, left, top, left, bot) - sw;
@@ -365,23 +379,23 @@ fn rasterize_sdf_icon(kind: ChromeIconKind, px: u32, color: Color) -> image::Han
                 }
                 ChromeIconKind::Command => {
                     // Terminal/command prompt `>_`
-                    let sw = (s / 24.0) * 1.2;
-                    let c1 = sd_seg(fx, fy, s * 0.20, s * 0.28, s * 0.44, s * 0.48) - sw;
-                    let c2 = sd_seg(fx, fy, s * 0.44, s * 0.48, s * 0.20, s * 0.68) - sw;
-                    let bar = sd_seg(fx, fy, s * 0.50, s * 0.72, s * 0.82, s * 0.72) - sw;
+                    let sw = (s / 24.0) * 0.95;
+                    let c1 = sd_seg(fx, fy, s * 0.21, s * 0.29, s * 0.44, s * 0.48) - sw;
+                    let c2 = sd_seg(fx, fy, s * 0.44, s * 0.48, s * 0.21, s * 0.67) - sw;
+                    let bar = sd_seg(fx, fy, s * 0.49, s * 0.71, s * 0.80, s * 0.71) - sw;
                     c1.min(c2).min(bar)
                 }
                 ChromeIconKind::Compare => {
                     // Opposing horizontal diff arrows
-                    let sw = (s / 24.0) * 1.15;
-                    let y1 = s * 0.34;
-                    let y2 = s * 0.66;
+                    let sw = (s / 24.0) * 0.95;
+                    let y1 = s * 0.33;
+                    let y2 = s * 0.67;
                     let top_shaft = sd_seg(fx, fy, s * 0.20, y1, s * 0.78, y1) - sw;
-                    let top_a1 = sd_seg(fx, fy, s * 0.62, y1 - s * 0.14, s * 0.80, y1) - sw;
-                    let top_a2 = sd_seg(fx, fy, s * 0.62, y1 + s * 0.14, s * 0.80, y1) - sw;
+                    let top_a1 = sd_seg(fx, fy, s * 0.63, y1 - s * 0.13, s * 0.80, y1) - sw;
+                    let top_a2 = sd_seg(fx, fy, s * 0.63, y1 + s * 0.13, s * 0.80, y1) - sw;
                     let bot_shaft = sd_seg(fx, fy, s * 0.22, y2, s * 0.80, y2) - sw;
-                    let bot_a1 = sd_seg(fx, fy, s * 0.38, y2 - s * 0.14, s * 0.20, y2) - sw;
-                    let bot_a2 = sd_seg(fx, fy, s * 0.38, y2 + s * 0.14, s * 0.20, y2) - sw;
+                    let bot_a1 = sd_seg(fx, fy, s * 0.37, y2 - s * 0.13, s * 0.20, y2) - sw;
+                    let bot_a2 = sd_seg(fx, fy, s * 0.37, y2 + s * 0.13, s * 0.20, y2) - sw;
                     top_shaft
                         .min(top_a1)
                         .min(top_a2)

@@ -20,6 +20,26 @@ pub enum DocumentError {
     Search(#[from] SearchError),
 }
 
+/// Numeric base for sequential insertion in the Column Editor (`Alt+C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnNumberFormat {
+    Decimal,
+    Hexadecimal,
+}
+
+/// Operation mode for [`Document::apply_column_editor`].
+#[derive(Debug, Clone)]
+pub enum ColumnEditorMode {
+    Text(String),
+    Numbers {
+        initial: isize,
+        step: isize,
+        repeat: usize,
+        leading_zeros: bool,
+        format: ColumnNumberFormat,
+    },
+}
+
 /// 1-based line and column coordinates for status display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPosition {
@@ -752,6 +772,96 @@ impl Document {
             self.extra_cursors = pairs.into_iter().skip(1).collect();
             self.preferred_col = None;
         }
+    }
+
+    /// Insert text or sequential numbers across active multi-cursors, selected lines,
+    /// or from the cursor line through the end of the document (`Alt+C`).
+    pub fn apply_column_editor(&mut self, mode: &ColumnEditorMode) {
+        let targets: Vec<(usize, usize)> = if !self.extra_cursors.is_empty() {
+            self.sorted_cursor_spans()
+        } else if let Some((sa, sb)) = self.selection_range()
+            && self.line_of_byte(sa) != self.line_of_byte(sb)
+        {
+            let l0 = self.line_of_byte(sa);
+            let l1 = self.line_of_byte(sb);
+            let col = self.cursor_position().column.saturating_sub(1);
+            (l0..=l1)
+                .map(|l| {
+                    let b = self.byte_at_line_col(l, col);
+                    (b, b)
+                })
+                .collect()
+        } else {
+            let pos = self.cursor_position();
+            let l0 = pos.line.saturating_sub(1);
+            let l1 = self.line_count().saturating_sub(1);
+            let col = pos.column.saturating_sub(1);
+            (l0..=l1)
+                .map(|l| {
+                    let b = self.byte_at_line_col(l, col);
+                    (b, b)
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let ops: Vec<(usize, usize, String)> = match mode {
+            ColumnEditorMode::Text(txt) => {
+                if txt.is_empty() {
+                    return;
+                }
+                targets
+                    .into_iter()
+                    .map(|(a, b)| (a, b, txt.clone()))
+                    .collect()
+            }
+            ColumnEditorMode::Numbers {
+                initial,
+                step,
+                repeat,
+                leading_zeros,
+                format,
+            } => {
+                let rep = (*repeat).max(1);
+                let raw_nums: Vec<isize> = (0..targets.len())
+                    .map(|i| initial.saturating_add(((i / rep) as isize).saturating_mul(*step)))
+                    .collect();
+                let formatted: Vec<String> = raw_nums
+                    .iter()
+                    .map(|&v| match format {
+                        ColumnNumberFormat::Decimal => format!("{v}"),
+                        ColumnNumberFormat::Hexadecimal => {
+                            if v < 0 {
+                                format!("-{:X}", v.unsigned_abs())
+                            } else {
+                                format!("{v:X}")
+                            }
+                        }
+                    })
+                    .collect();
+                let max_w = if *leading_zeros {
+                    formatted.iter().map(String::len).max().unwrap_or(1)
+                } else {
+                    0
+                };
+                targets
+                    .into_iter()
+                    .zip(formatted)
+                    .map(|((a, b), s)| {
+                        let padded = if *leading_zeros && s.len() < max_w && !s.starts_with('-') {
+                            format!("{:0>width$}", s, width = max_w)
+                        } else {
+                            s
+                        };
+                        (a, b, padded)
+                    })
+                    .collect()
+            }
+        };
+        self.apply_multi_edits(ops);
     }
 
     /// All active caret byte offsets (primary + extra cursors).

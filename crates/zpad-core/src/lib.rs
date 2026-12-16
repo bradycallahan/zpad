@@ -10,7 +10,7 @@ pub mod search;
 pub mod transforms;
 
 pub use diff::{DiffReport, DiffRow, DiffTag, diff_texts};
-pub use document::{CursorPosition, Document, DocumentError};
+pub use document::{ColumnEditorMode, ColumnNumberFormat, CursorPosition, Document, DocumentError};
 pub use encoding::{LineEnding, TextEncoding};
 pub use search::{
     DiskSearchHit, SearchError, SearchMatch, SearchOptions, find_in_files, word_at_byte,
@@ -277,5 +277,28 @@ mod tests {
         doc.acknowledge_disk_state();
         assert!(!doc.has_changed_on_disk());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn column_editor_inserts_padded_sequence_atomically() {
+        let mut doc = Document::from_text(
+            "c1",
+            "seq.txt",
+            None,
+            "a\nb\nc\nd\n",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        doc.select_column_block(0, 0, 3, 0);
+        doc.apply_column_editor(&ColumnEditorMode::Numbers {
+            initial: 8,
+            step: 2,
+            repeat: 1,
+            leading_zeros: true,
+            format: ColumnNumberFormat::Decimal,
+        });
+        assert_eq!(doc.text(), "08a\n10b\n12c\n14d\n");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a\nb\nc\nd\n");
     }
 }
