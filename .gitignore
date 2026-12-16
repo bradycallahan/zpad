@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Windows / macOS / Linux OS files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+AppleDouble
+.LSOverride
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# Environment & local scratch files
+.env
+.env.*
+*.log
+*.tmp
