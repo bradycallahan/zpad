@@ -27,6 +27,7 @@ const CARET_BLINK_MS: u128 = 530;
 const SCROLLBAR_WIDTH: f32 = 10.0;
 const MAX_RENDER_LINE_BYTES: usize = 8_192;
 const BOOKMARK_MARGIN_W: f32 = 16.0;
+const FOLD_GUTTER_W: f32 = 14.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveKind {
@@ -66,6 +67,12 @@ pub enum EditorEvent {
     SelectWordAt(usize),
     SelectLineAt(usize),
     ToggleBookmark(usize),
+    ToggleFold(usize),
+    ContextMenu {
+        byte: usize,
+        position: Point,
+    },
+    OpenUrl(String),
     Move(MoveKind, bool),
     InsertText(String),
     InsertNewline,
@@ -180,11 +187,13 @@ pub struct EditorView<'a, Message> {
     word_wrap: bool,
     show_whitespace: bool,
     show_eol: bool,
+    show_indent_guides: bool,
     syntax_lang: &'a SyntaxLanguage,
     highlight_cache: &'a RefCell<HighlightCache>,
     matches: &'a [SearchMatch],
     active_match: Option<usize>,
     marked_ranges: &'a [(usize, usize, u8)],
+    smart_highlights: Vec<(usize, usize)>,
     on_event: Box<dyn Fn(EditorEvent) -> Message + 'a>,
 }
 
@@ -201,11 +210,13 @@ impl<'a, Message> EditorView<'a, Message> {
         word_wrap: bool,
         show_whitespace: bool,
         show_eol: bool,
+        show_indent_guides: bool,
         syntax_lang: &'a SyntaxLanguage,
         highlight_cache: &'a RefCell<HighlightCache>,
         matches: &'a [SearchMatch],
         active_match: Option<usize>,
         marked_ranges: &'a [(usize, usize, u8)],
+        smart_highlights: Vec<(usize, usize)>,
         on_event: impl Fn(EditorEvent) -> Message + 'a,
     ) -> Self {
         Self {
@@ -219,11 +230,13 @@ impl<'a, Message> EditorView<'a, Message> {
             word_wrap,
             show_whitespace,
             show_eol,
+            show_indent_guides,
             syntax_lang,
             highlight_cache,
             matches,
             active_match,
             marked_ranges,
+            smart_highlights,
             on_event: Box::new(on_event),
         }
     }
@@ -239,7 +252,7 @@ impl<'a, Message> EditorView<'a, Message> {
     fn gutter_width(&self, cell_width: f32) -> f32 {
         let digits = self.doc.line_count().max(10).ilog10() as usize + 1;
         let col_digits = digits.max(3) as f32;
-        (BOOKMARK_MARGIN_W + col_digits * cell_width + 14.0).ceil()
+        (BOOKMARK_MARGIN_W + col_digits * cell_width + 6.0 + FOLD_GUTTER_W).ceil()
     }
 
     fn wrap_cols_for_width(&self, total_width: f32, cell_width: f32) -> usize {
@@ -456,6 +469,13 @@ where
                         return;
                     }
 
+                    // Right fold margin click toggles code block folding
+                    if pos.x >= gutter_w - FOLD_GUTTER_W && pos.x < gutter_w {
+                        shell.publish((self.on_event)(EditorEvent::ToggleFold(clicked_line)));
+                        shell.capture_event();
+                        return;
+                    }
+
                     // Line number click selects entire line
                     if pos.x < gutter_w {
                         let start = self.doc.line_start_byte(clicked_line);
@@ -480,7 +500,11 @@ where
                     }
 
                     if state.modifiers.command() {
-                        shell.publish((self.on_event)(EditorEvent::AddCursorAt(byte)));
+                        if let Some(url) = self.url_at_byte(clicked_line, byte) {
+                            shell.publish((self.on_event)(EditorEvent::OpenUrl(url)));
+                        } else {
+                            shell.publish((self.on_event)(EditorEvent::AddCursorAt(byte)));
+                        }
                         shell.capture_event();
                         return;
                     }
@@ -501,6 +525,16 @@ where
                             shell.publish((self.on_event)(EditorEvent::SelectLineAt(byte)));
                         }
                     }
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    let byte = self.byte_at_point(pos, bounds, state, text_origin_x, line_h);
+                    shell.publish((self.on_event)(EditorEvent::ContextMenu {
+                        byte,
+                        position: Point::new(bounds.x + pos.x, bounds.y + pos.y),
+                    }));
                     shell.capture_event();
                 }
             }
@@ -897,9 +931,14 @@ where
         let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
 
         // 2. Fetch viewport rows & viewport-cached syntax spans
-        let rows = self
-            .doc
-            .viewport_lines(first_line, visible_count, MAX_RENDER_LINE_BYTES);
+        let raw_rows =
+            self.doc
+                .viewport_lines(first_line, visible_count + 64, MAX_RENDER_LINE_BYTES);
+        let rows: Vec<_> = raw_rows
+            .into_iter()
+            .filter(|(line_idx, _, _)| !self.doc.is_line_hidden_by_fold(*line_idx))
+            .take(visible_count + 4)
+            .collect();
         let syntax_rows = self.highlight_cache.borrow_mut().highlight_viewport(
             self.doc,
             self.doc.revision(),
@@ -925,7 +964,7 @@ where
             .collect();
 
         renderer.with_layer(bounds, |renderer| {
-            // Gutter pass (active line highlight, active bar, bookmark dot, line number)
+            // Gutter pass (active line highlight, active bar, bookmark dot, line number, fold box)
             let mut cur_y = bounds.y - y_sub;
             for (rel, (line_idx, _line_str, _truncated)) in rows.iter().enumerate() {
                 let seg_count = row_wraps[rel].len();
@@ -979,7 +1018,7 @@ where
                         Text {
                             content: (line_idx + 1).to_string(),
                             bounds: Size::new(
-                                (gutter_w - BOOKMARK_MARGIN_W - 10.0).max(16.0),
+                                (gutter_w - BOOKMARK_MARGIN_W - FOLD_GUTTER_W - 4.0).max(16.0),
                                 line_h,
                             ),
                             size: Pixels((self.font_size - 1.5).max(10.0)),
@@ -990,7 +1029,7 @@ where
                             shaping: text::Shaping::Basic,
                             wrapping: text::Wrapping::None,
                         },
-                        Point::new(bounds.x + gutter_w - 10.0, cur_y + line_h * 0.5),
+                        Point::new(bounds.x + gutter_w - FOLD_GUTTER_W - 4.0, cur_y + line_h * 0.5),
                         if *line_idx == active_line_idx {
                             p.text_primary
                         } else {
@@ -998,6 +1037,41 @@ where
                         },
                         Rectangle::new(Point::new(bounds.x, cur_y), Size::new(gutter_w, line_h)),
                     );
+
+                    // Code folding indicator (`-` expanded / `+` collapsed)
+                    if self.doc.fold_end_line(*line_idx).is_some() {
+                        let folded = self.doc.is_folded(*line_idx);
+                        let fc = bounds.x + gutter_w - FOLD_GUTTER_W * 0.5 - 1.0;
+                        let fy = cur_y + line_h * 0.5;
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(Point::new(fc - 4.0, fy - 4.0), Size::new(8.0, 8.0)),
+                                border: Border {
+                                    color: p.border_subtle,
+                                    width: 1.0,
+                                    radius: Radius::from(1.5),
+                                },
+                                ..Quad::default()
+                            },
+                            Background::Color(if folded { p.bg_elevated } else { p.bg_gutter }),
+                        );
+                        renderer.fill_quad(
+                            Quad {
+                                bounds: Rectangle::new(Point::new(fc - 2.0, fy - 0.5), Size::new(4.0, 1.0)),
+                                ..Quad::default()
+                            },
+                            Background::Color(if folded { p.accent_primary } else { p.text_muted }),
+                        );
+                        if folded {
+                            renderer.fill_quad(
+                                Quad {
+                                    bounds: Rectangle::new(Point::new(fc - 0.5, fy - 2.0), Size::new(1.0, 4.0)),
+                                    ..Quad::default()
+                                },
+                                Background::Color(p.accent_primary),
+                            );
+                        }
+                    }
                 }
                 cur_y += block_h;
                 if cur_y > bounds.y + bounds.height {
@@ -1109,6 +1183,70 @@ where
                                     },
                                     Background::Color(mark_style_color(style_slot, p.is_dark)),
                                 );
+                            }
+                        }
+
+                        // Smart Highlighting (auto-highlight all matching occurrences of selected identifier)
+                        for &(sa, sb) in &self.smart_highlights {
+                            if sb <= seg_abs_a || sa >= seg_abs_b {
+                                continue;
+                            }
+                            let la = sa.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let lb = sb.saturating_sub(seg_abs_a).min(seg_str.len());
+                            let x0 = text_origin_x
+                                + visual_column_from(&seg_str[..la], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            let x1 = text_origin_x
+                                + visual_column_from(&seg_str[..lb], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            if x1 > x0 {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x0, y + 1.0),
+                                            Size::new(x1 - x0, (line_h - 2.0).max(2.0)),
+                                        ),
+                                        border: Border {
+                                            color: Color {
+                                                a: 0.45,
+                                                ..p.status_success
+                                            },
+                                            width: 1.0,
+                                            radius: Radius::from(2.0),
+                                        },
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(Color {
+                                        a: if p.is_dark { 0.16 } else { 0.22 },
+                                        ..p.status_success
+                                    }),
+                                );
+                            }
+                        }
+
+                        // Vertical Indent Guides
+                        if self.show_indent_guides && seg_idx == 0 {
+                            let lead_cols = leading_indent_cols(line_str, self.tab_width);
+                            let step = self.tab_width.max(1);
+                            let mut col = step;
+                            while col <= lead_cols {
+                                let gx = text_origin_x + col as f32 * state.cell_width;
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(gx, y),
+                                            Size::new(1.0, line_h),
+                                        ),
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(Color {
+                                        a: 0.35,
+                                        ..p.border_subtle
+                                    }),
+                                );
+                                col += step;
                             }
                         }
 
@@ -1280,6 +1418,79 @@ where
                             }
                         }
 
+                        // Subtle clickable URL underline (`Ctrl+Click` opens)
+                        for (ua, ub) in url_spans_in_line(seg_str) {
+                            let u0 = text_origin_x
+                                + visual_column_from(&seg_str[..ua], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            let u1 = text_origin_x
+                                + visual_column_from(&seg_str[..ub], seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col) as f32
+                                    * state.cell_width;
+                            if u1 > u0 {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(u0, y + line_h - 3.0),
+                                            Size::new(u1 - u0, 1.0),
+                                        ),
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(Color {
+                                        a: 0.65,
+                                        ..p.accent_primary
+                                    }),
+                                );
+                            }
+                        }
+
+                        // Folded block summary pill (`[+N lines]`)
+                        if is_last_seg
+                            && let Some(folded_n) = self.doc.folded_line_count_under(*line_idx)
+                        {
+                            let end_col =
+                                visual_column_from(seg_str, seg.start_col, self.tab_width)
+                                    .saturating_sub(seg.start_col);
+                            let px = text_origin_x + end_col as f32 * state.cell_width + 8.0;
+                            let badge = format!("... +{folded_n} lines");
+                            let pill_fs = (self.font_size - 2.5).max(9.5);
+                            let pill_w = badge.len() as f32 * (pill_fs * 0.62) + 12.0;
+                            let pill_h = (line_h - 4.0).max(12.0);
+                            let pill_y = y + (line_h - pill_h) * 0.5;
+                            renderer.fill_quad(
+                                Quad {
+                                    bounds: Rectangle::new(
+                                        Point::new(px, pill_y),
+                                        Size::new(pill_w, pill_h),
+                                    ),
+                                    border: Border {
+                                        color: p.border_subtle,
+                                        width: 1.0,
+                                        radius: Radius::from(3.0),
+                                    },
+                                    ..Quad::default()
+                                },
+                                Background::Color(p.bg_elevated),
+                            );
+                            renderer.fill_text(
+                                Text {
+                                    content: badge,
+                                    bounds: Size::new(pill_w, pill_h),
+                                    size: Pixels(pill_fs),
+                                    line_height: text::LineHeight::Absolute(Pixels(pill_h)),
+                                    font,
+                                    align_x: text::Alignment::Center,
+                                    align_y: alignment::Vertical::Center,
+                                    shaping: text::Shaping::Basic,
+                                    wrapping: text::Wrapping::None,
+                                },
+                                Point::new(px + pill_w * 0.5, pill_y + pill_h * 0.5),
+                                p.accent_primary,
+                                text_area,
+                            );
+                        }
+
                         // Framed end-of-line pill when Show EOL is enabled
                         if self.show_eol && is_last_seg && *line_idx + 1 < total_lines {
                             let eol_label = self.doc.line_ending().label();
@@ -1439,6 +1650,18 @@ impl<'a, Message> EditorView<'a, Message> {
         (rel_x / state.cell_width).round() as usize
     }
 
+    fn url_at_byte(&self, line_idx: usize, byte: usize) -> Option<String> {
+        let (la, lb) = self.doc.line_content_range(line_idx);
+        let line_str = self.doc.rope().byte_slice(la..lb).to_string();
+        let rel = byte.saturating_sub(la);
+        for (ua, ub) in url_spans_in_line(&line_str) {
+            if rel >= ua && rel <= ub {
+                return Some(line_str[ua..ub].to_owned());
+            }
+        }
+        None
+    }
+
     fn line_at_local_y(
         &self,
         local_y: f32,
@@ -1447,20 +1670,23 @@ impl<'a, Message> EditorView<'a, Message> {
         line_h: f32,
     ) -> usize {
         let total = self.doc.line_count();
-        if !self.word_wrap {
-            return ((state.scroll_line + local_y / line_h).floor().max(0.0) as usize)
-                .min(total.saturating_sub(1));
-        }
         let first_line = state.scroll_line.floor().max(0.0) as usize;
         let y_sub = (state.scroll_line - first_line as f32) * line_h;
         let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
         let mut cur_y = -y_sub;
-        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 64));
+        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 128));
         for line_idx in first_line..max_scan {
-            let (la, lb) = self.doc.line_content_range(line_idx);
-            let line_str = self.doc.rope().byte_slice(la..lb).to_string();
-            let segs = wrap_line_segments(&line_str, self.tab_width, wrap_cols);
-            cur_y += segs.len() as f32 * line_h;
+            if self.doc.is_line_hidden_by_fold(line_idx) {
+                continue;
+            }
+            let rows_for_line = if self.word_wrap {
+                let (la, lb) = self.doc.line_content_range(line_idx);
+                let line_str = self.doc.rope().byte_slice(la..lb).to_string();
+                wrap_line_segments(&line_str, self.tab_width, wrap_cols).len()
+            } else {
+                1
+            };
+            cur_y += rows_for_line as f32 * line_h;
             if local_y < cur_y {
                 return line_idx;
             }
@@ -1481,8 +1707,7 @@ impl<'a, Message> EditorView<'a, Message> {
         let target_visual_col = (rel_x / state.cell_width).round() as usize;
 
         if !self.word_wrap {
-            let line_idx = ((state.scroll_line + local_pos.y / line_h).floor().max(0.0) as usize)
-                .min(total.saturating_sub(1));
+            let line_idx = self.line_at_local_y(local_pos.y, bounds, state, line_h);
             let (la, lb) = self.doc.line_content_range(line_idx);
             let line_str = self.doc.rope().byte_slice(la..lb).to_string();
 
@@ -1504,8 +1729,11 @@ impl<'a, Message> EditorView<'a, Message> {
         let y_sub = (state.scroll_line - first_line as f32) * line_h;
         let wrap_cols = self.wrap_cols_for_width(bounds.width, state.cell_width);
         let mut cur_y = -y_sub;
-        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 64));
+        let max_scan = total.min(first_line + ((bounds.height / line_h).ceil() as usize + 128));
         for line_idx in first_line..max_scan {
+            if self.doc.is_line_hidden_by_fold(line_idx) {
+                continue;
+            }
             let (la, lb) = self.doc.line_content_range(line_idx);
             let line_str = self.doc.rope().byte_slice(la..lb).to_string();
             let segs = wrap_line_segments(&line_str, self.tab_width, wrap_cols);
@@ -1531,6 +1759,53 @@ impl<'a, Message> EditorView<'a, Message> {
         }
         self.doc.byte_len()
     }
+}
+
+fn leading_indent_cols(line: &str, tab_width: usize) -> usize {
+    let tw = tab_width.max(1);
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if ch == ' ' {
+            col += 1;
+        } else if ch == '\t' {
+            col += tw - (col % tw);
+        } else {
+            break;
+        }
+    }
+    col
+}
+
+fn url_spans_in_line(line: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < line.len() {
+        let rest = &line[pos..];
+        let next = rest
+            .find("https://")
+            .into_iter()
+            .chain(rest.find("http://"))
+            .min();
+        let Some(rel) = next else {
+            break;
+        };
+        let start = pos + rel;
+        let mut end = start;
+        for ch in line[start..].chars() {
+            if ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | ')' | ']' | '`') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        while end > start && matches!(line.as_bytes()[end - 1], b'.' | b',' | b';' | b':') {
+            end -= 1;
+        }
+        if end > start + 8 {
+            out.push((start, end));
+        }
+        pos = end.max(start + 1);
+    }
+    out
 }
 
 fn wrap_line_segments(line: &str, tab_width: usize, wrap_cols: usize) -> Vec<WrapSegment> {

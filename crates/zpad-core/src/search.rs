@@ -12,7 +12,49 @@ use thiserror::Error;
 pub struct SearchOptions {
     pub case_sensitive: bool,
     pub regex: bool,
+    pub extended: bool,
     pub whole_word: bool,
+}
+
+/// Expand Notepad++ Extended-mode escapes (`\n`, `\r`, `\t`, `\0`, `\\`, `\xHH`).
+pub fn decode_extended_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('\\') => out.push('\\'),
+            Some('x') => {
+                let h1 = chars.peek().copied();
+                if let Some(d1) = h1.and_then(|d| d.to_digit(16)) {
+                    chars.next();
+                    let d2 = chars.peek().copied().and_then(|d| d.to_digit(16));
+                    if let Some(d2) = d2 {
+                        chars.next();
+                        let val = ((d1 << 4) | d2) as u8;
+                        out.push(val as char);
+                    } else {
+                        out.push((d1 as u8) as char);
+                    }
+                } else {
+                    out.push_str("\\x");
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +97,12 @@ pub fn find_all(
         return Ok(Vec::new());
     }
 
-    if !opts.regex && opts.case_sensitive && !opts.whole_word && !query.contains('\n') {
+    if !opts.regex
+        && !opts.extended
+        && opts.case_sensitive
+        && !opts.whole_word
+        && !query.contains('\n')
+    {
         let finder = memmem::Finder::new(query.as_bytes());
         let mut matches = Vec::new();
         let mut byte_offset = 0usize;
@@ -267,10 +314,15 @@ pub fn replace_in_files(
             files_modified += 1;
             modified_paths.push(path.clone());
             if !dry_run {
+                let effective_rep = if opts.extended && !opts.regex {
+                    decode_extended_escapes(replacement)
+                } else {
+                    replacement.to_owned()
+                };
                 let updated = if opts.regex {
                     re.replace_all(&decoded.text, replacement).into_owned()
                 } else {
-                    re.replace_all(&decoded.text, regex::NoExpand(replacement))
+                    re.replace_all(&decoded.text, regex::NoExpand(&effective_rep))
                         .into_owned()
                 };
                 let encoded = encode_text(&updated, decoded.encoding, decoded.line_ending);
@@ -329,7 +381,12 @@ fn build_regex(query: &str, opts: &SearchOptions) -> Result<regex::Regex, Search
             query.to_owned()
         }
     } else {
-        let escaped = regex::escape(query);
+        let raw = if opts.extended {
+            decode_extended_escapes(query)
+        } else {
+            query.to_owned()
+        };
+        let escaped = regex::escape(&raw);
         if opts.whole_word {
             format!(r"\b{escaped}\b")
         } else {

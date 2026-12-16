@@ -91,3 +91,24 @@ pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
 pub fn move_to_recycle_bin(path: &std::path::Path) -> Result<(), String> {
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
+
+/// Open an external `http://`/`https://` URL or HTML print file using the system default handler.
+pub fn open_external(target: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}

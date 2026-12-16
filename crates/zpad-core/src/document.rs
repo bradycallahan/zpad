@@ -20,6 +20,14 @@ pub enum DocumentError {
     Search(#[from] SearchError),
 }
 
+/// Code outline symbol extracted by [`Document::extract_outline`] (Function List).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub line_1based: usize,
+}
+
 /// Numeric base for sequential insertion in the Column Editor (`Alt+C`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnNumberFormat {
@@ -63,6 +71,8 @@ pub struct Document {
     extra_cursors: Vec<(usize, Option<usize>)>,
     preferred_col: Option<usize>,
     bookmarks: BTreeSet<usize>,
+    folded_starts: BTreeSet<usize>,
+    read_only: bool,
     revision: u64,
     disk_stamp: Option<(u64, SystemTime)>,
     history: History,
@@ -84,6 +94,8 @@ impl Document {
             extra_cursors: Vec::new(),
             preferred_col: None,
             bookmarks: BTreeSet::new(),
+            folded_starts: BTreeSet::new(),
+            read_only: false,
             revision: 0,
             disk_stamp: None,
             history: History::new(),
@@ -112,6 +124,8 @@ impl Document {
             extra_cursors: Vec::new(),
             preferred_col: None,
             bookmarks: BTreeSet::new(),
+            folded_starts: BTreeSet::new(),
+            read_only: false,
             revision: 0,
             disk_stamp: None,
             history: History::new(),
@@ -263,6 +277,254 @@ impl Document {
 
     pub fn bookmark_count(&self) -> usize {
         self.bookmarks.len()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self, ro: bool) {
+        self.read_only = ro;
+    }
+
+    /// Return the inclusive 0-based closing line of a foldable brace or indent block at `line_idx`.
+    pub fn fold_end_line(&self, line_idx: usize) -> Option<usize> {
+        let total = self.rope.line_len();
+        if line_idx + 1 >= total {
+            return None;
+        }
+        let cur = self.rope.line(line_idx).to_string();
+        let trimmed = cur.trim_end();
+        if trimmed.ends_with('{') || trimmed.ends_with('[') || trimmed.ends_with('(') {
+            let (open_ch, close_ch) = if trimmed.ends_with('{') {
+                ('{', '}')
+            } else if trimmed.ends_with('[') {
+                ('[', ']')
+            } else {
+                ('(', ')')
+            };
+            let mut depth = 0isize;
+            let scan_end = total.min(line_idx + 4_000);
+            for li in line_idx..scan_end {
+                let s = self.rope.line(li).to_string();
+                for ch in s.chars() {
+                    if ch == open_ch {
+                        depth += 1;
+                    } else if ch == close_ch {
+                        depth -= 1;
+                        if depth <= 0 && li > line_idx {
+                            return Some(li);
+                        }
+                    }
+                }
+            }
+        }
+        if trimmed.ends_with(':') {
+            let base_indent = cur.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let scan_end = total.min(line_idx + 1_000);
+            let mut last_body = line_idx;
+            for li in (line_idx + 1)..scan_end {
+                let s = self.rope.line(li).to_string();
+                if s.trim().is_empty() {
+                    continue;
+                }
+                let ind = s.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                if ind > base_indent {
+                    last_body = li;
+                } else {
+                    break;
+                }
+            }
+            if last_body > line_idx {
+                return Some(last_body);
+            }
+        }
+        None
+    }
+
+    pub fn is_folded(&self, line_idx: usize) -> bool {
+        self.folded_starts.contains(&line_idx)
+    }
+
+    /// Return `true` if `line_idx` is hidden inside an ancestor folded block.
+    pub fn is_line_hidden_by_fold(&self, line_idx: usize) -> bool {
+        for &start in &self.folded_starts {
+            if start >= line_idx {
+                break;
+            }
+            if let Some(end) = self.fold_end_line(start)
+                && line_idx <= end
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Toggle code folding on 0-based `line_idx`. Returns `true` if foldable.
+    pub fn toggle_fold(&mut self, line_idx: usize) -> bool {
+        if self.folded_starts.remove(&line_idx) {
+            return true;
+        }
+        if self.fold_end_line(line_idx).is_some() {
+            self.folded_starts.insert(line_idx);
+            return true;
+        }
+        false
+    }
+
+    pub fn fold_all(&mut self) {
+        let total = self.rope.line_len().min(20_000);
+        self.folded_starts.clear();
+        for li in 0..total {
+            if self.fold_end_line(li).is_some() {
+                self.folded_starts.insert(li);
+            }
+        }
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folded_starts.clear();
+    }
+
+    pub fn folded_line_count_under(&self, start_line: usize) -> Option<usize> {
+        if !self.folded_starts.contains(&start_line) {
+            return None;
+        }
+        self.fold_end_line(start_line)
+            .map(|end| end.saturating_sub(start_line))
+    }
+
+    /// Extract code/heading symbols for the Function List panel.
+    pub fn extract_outline(&self) -> Vec<OutlineSymbol> {
+        let mut out = Vec::new();
+        let total = self.rope.line_len().min(25_000);
+        for li in 0..total {
+            let line = self.rope.line(li).to_string();
+            let tr = line.trim();
+            if tr.is_empty() {
+                continue;
+            }
+            if let Some(rest) = tr
+                .strip_prefix("# ")
+                .or_else(|| tr.strip_prefix("## "))
+                .or_else(|| tr.strip_prefix("### "))
+                && !rest.trim().is_empty()
+            {
+                out.push(OutlineSymbol {
+                    name: rest.trim().to_owned(),
+                    kind: "Heading",
+                    line_1based: li + 1,
+                });
+                continue;
+            }
+            let stripped = tr
+                .strip_prefix("pub(crate) ")
+                .or_else(|| tr.strip_prefix("pub "))
+                .or_else(|| tr.strip_prefix("export default "))
+                .or_else(|| tr.strip_prefix("export "))
+                .or_else(|| tr.strip_prefix("async "))
+                .unwrap_or(tr);
+            let matched = [
+                ("fn ", "fn"),
+                ("def ", "def"),
+                ("function ", "fn"),
+                ("func ", "fn"),
+                ("struct ", "struct"),
+                ("enum ", "enum"),
+                ("trait ", "trait"),
+                ("class ", "class"),
+                ("interface ", "iface"),
+                ("impl ", "impl"),
+                ("mod ", "mod"),
+            ]
+            .into_iter()
+            .find_map(|(kw, kind)| stripped.strip_prefix(kw).map(|rest| (kind, rest)));
+
+            if let Some((kind, rest)) = matched {
+                let ident: String = rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == ':' || *c == '<')
+                    .collect();
+                if !ident.is_empty() {
+                    out.push(OutlineSymbol {
+                        name: ident,
+                        kind,
+                        line_1based: li + 1,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Return `(prefix_start_byte, prefix)` for the word immediately before the caret.
+    pub fn word_prefix_at_cursor(&self) -> (usize, String) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        let la = self.line_start_byte(line_idx);
+        let prefix = self.rope.byte_slice(la..self.cursor_byte).to_string();
+        let bytes = prefix.as_bytes();
+        let mut s = bytes.len();
+        while s > 0 && (bytes[s - 1].is_ascii_alphanumeric() || bytes[s - 1] == b'_') {
+            s -= 1;
+        }
+        (la + s, prefix[s..].to_owned())
+    }
+
+    /// Collect matching identifier completions from words across the active buffer (`Ctrl+Space`).
+    pub fn complete_word_candidates(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let scan_lines = self.rope.line_len().min(10_000);
+        for li in 0..scan_lines {
+            let s = self.rope.line(li).to_string();
+            let mut cur = String::new();
+            for ch in s.chars() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    cur.push(ch);
+                } else if !cur.is_empty() {
+                    if cur.len() >= 2 && cur != prefix && cur.starts_with(prefix) {
+                        seen.insert(cur.clone());
+                    }
+                    cur.clear();
+                }
+            }
+            if !cur.is_empty() && cur.len() >= 2 && cur != prefix && cur.starts_with(prefix) {
+                seen.insert(cur);
+            }
+            if seen.len() >= limit * 4 {
+                break;
+            }
+        }
+        seen.into_iter().take(limit).collect()
+    }
+
+    /// Render a standalone, print-ready HTML document preserving line numbers and monospace layout.
+    pub fn to_printable_html(&self, bg_hex: &str, fg_hex: &str) -> String {
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let mut body = String::new();
+        for (i, line) in self.text().split('\n').enumerate() {
+            body.push_str(&format!(
+                "<tr><td class=\"ln\">{}</td><td class=\"code\">{}</td></tr>\n",
+                i + 1,
+                esc(line)
+            ));
+        }
+        format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title>\
+            <style>body{{background:{bg_hex};color:{fg_hex};font-family:'Cascadia Mono',Consolas,monospace;font-size:13px;margin:24px;}}\
+            h2{{font-family:'Segoe UI',sans-serif;font-size:15px;margin-bottom:12px;}}\
+            table{{border-collapse:collapse;width:100%;}}td{{padding:1px 8px;vertical-align:top;white-space:pre-wrap;}}\
+            .ln{{color:#78859b;text-align:right;user-select:none;width:48px;border-right:1px solid #334;}}\
+            @media print{{body{{background:#fff;color:#000;}}button{{display:none;}}}}</style></head>\
+            <body><h2>{}</h2><table>{body}</table><script>window.onload=()=>setTimeout(()=>window.print(),150);</script></body></html>",
+            esc(&self.title),
+            esc(&self.title),
+        )
     }
 
     /// Toggle bookmark on 0-based `line_idx`.
@@ -593,6 +855,9 @@ impl Document {
 
     /// Replace full buffer text (recording a single undoable transaction).
     pub fn replace_all_text(&mut self, new_text_lf: &str) {
+        if self.read_only {
+            return;
+        }
         let old = self.rope.to_string();
         if old == new_text_lf {
             return;
@@ -732,6 +997,7 @@ impl Document {
         let opts = SearchOptions {
             case_sensitive: true,
             regex: false,
+            extended: false,
             whole_word: false,
         };
         let Ok(hits) = find_all(&self.rope, &needle, &opts) else {
@@ -1286,6 +1552,9 @@ impl Document {
 
     /// Insert text at cursor (or across all active cursors atomically).
     pub fn insert_text(&mut self, text: &str) {
+        if self.read_only {
+            return;
+        }
         if !self.extra_cursors.is_empty() {
             let mut cursors = self.sorted_cursor_spans();
             let line_parts: Option<Vec<&str>> = if text.contains('\n') {
@@ -1354,6 +1623,9 @@ impl Document {
 
     /// Delete one grapheme (or active selection) backward from each cursor.
     pub fn backspace(&mut self) {
+        if self.read_only {
+            return;
+        }
         if !self.extra_cursors.is_empty() {
             let spans = self.sorted_cursor_spans();
             let ops: Vec<(usize, usize, String)> = spans
@@ -1443,7 +1715,7 @@ impl Document {
     }
 
     fn apply_multi_edits(&mut self, mut ops_asc: Vec<(usize, usize, String)>) {
-        if ops_asc.is_empty() {
+        if self.read_only || ops_asc.is_empty() {
             return;
         }
         let cursor_before = self.cursor_byte;
@@ -1645,6 +1917,9 @@ impl Document {
 
     /// Undo the latest transaction.
     pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(tx) = self.history.pop_undo() else {
             return false;
         };
@@ -1654,6 +1929,9 @@ impl Document {
 
     /// Redo the latest undone transaction.
     pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(tx) = self.history.pop_redo() else {
             return false;
         };
@@ -1685,6 +1963,9 @@ impl Document {
         replacement: &str,
         opts: &SearchOptions,
     ) -> Result<usize, DocumentError> {
+        if self.read_only {
+            return Ok(0);
+        }
         let matches = find_all(&self.rope, query, opts)?;
         if matches.is_empty() {
             return Ok(0);
@@ -1730,6 +2011,9 @@ impl Document {
         inserted: &str,
         coalesce_kind: CoalesceKind,
     ) {
+        if self.read_only {
+            return;
+        }
         let cursor_before = self.cursor_byte;
         let deleted = self.rope.byte_slice(start..end).to_string();
         self.rope.replace(start..end, inserted);

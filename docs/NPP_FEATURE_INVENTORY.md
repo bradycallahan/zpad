@@ -27,14 +27,14 @@
 - [x] **External File Change Watcher** (detects external disk mtime/size changes on focus with non-modal `[Reload from Disk]` / `[Ignore]` banner)
 - [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
 - [~] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`; `--wait` modal block pending)
-- [ ] **Print / Export HTML-RTF**
+- [x] **Print / Export HTML-RTF** (`File -> Print...` / `Ctrl+P` printable HTML preview & `File -> Export as HTML...`)
 
 ---
 
 ## 2. Tab Bar & Window Management
 
 - [x] **Integrated Frameless Title Bar** (`34 px`, menus + draggable title + Windows caption controls)
-- [x] **Seamless Tab Strip** (`32 px`, dirty indicators, middle/button close, horizontal scroll)
+- [x] **Seamless Tab Strip** (`32 px`, dirty indicators, middle/button close, double-click empty strip to open new tab, horizontal scroll)
 - [x] **Cycle Tabs** (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`)
 - [x] **Always on Top** (`View -> Always on Top`)
 - [x] **Full Screen (`F11`)** & **Distraction-Free / Post-It Mode (`F12`)**
@@ -77,7 +77,7 @@
 
 ## 5. Search, Navigation & Bookmarks
 
-- [x] **Find (`Ctrl+F`) & Replace (`Ctrl+H`)** (`Case Aa`, `Regex .*`, `Whole Word \b`, `Replace`, `Replace All` atomic undo)
+- [x] **Find (`Ctrl+F`) & Replace (`Ctrl+H`)** (`Case Aa`, `Regex .*`, `Whole Word \b`, `Extended (\n \r \t)`, `Count`, `Replace`, `Replace All` atomic undo)
 - [x] **Find Next / Previous** (`F3` / `Shift+F3`)
 - [x] **Volatile Find Next / Previous** (`Ctrl+F3` / `Ctrl+Shift+F3` — search word/selection directly)
 - [x] **Find All in Open Tabs** (`Ctrl+Shift+F`) + **Dockable Search Results Drawer**
@@ -97,8 +97,10 @@
 - [x] **Document Summary** (`Words`, `Characters`, `Non-space chars`, `Lines`, `Bytes`)
 - [x] **Command Palette (`Ctrl+Shift+P`)**
 - [x] **Soft Word Wrap** (`Alt+W` / `View -> Word Wrap`, persisted in `config.json`)
-- [ ] **Code Folding** (brace/indent folding margins)
-- [ ] **Document Map** (miniature overview strip for large logs)
+- [x] **Code Folding** (brace & indent folding gutter markers, collapse/expand, `Fold All` / `Unfold All` / `Ctrl+Alt+F`, collapsed `+N lines` badge)
+- [x] **Document Map** (`View -> Document Map` miniature overview strip with click-to-jump)
+- [x] **Function List** (`View -> Function List` sidebar scanning `fn`, `struct`, `def`, `class`, `impl`, Markdown headings)
+- [x] **Right-Click Editor Context Menu, Indent Guides, Smart Highlighting, Auto-Close Brackets, `Ctrl+Space` Auto-Complete, Clickable URLs (`Ctrl+Click`), Read-Only Mode, Begin/End Select, Join/Split Lines (`Ctrl+J`/`Ctrl+I`), Clipboard History & Character Panel**
 - [~] **Hex Viewer / Editor Mode** (virtualized `HexView` offset + 16-byte hex + ASCII pane shipped; byte-level hex editing pending)
 
 ---
@@ -120,7 +122,7 @@
 
 - [x] **Macro Record / Playback / Run Multiple Times** (`Ctrl+Shift+R`, `F6`, `Shift+F6` / `Tools -> Macro`)
 - [x] **Preferences Dialog & Persistent `config.json`** (font size, monospace font family picker, word wrap, tab width `2/4/8`, auto-indent, markers, default EOL, window geometry, theme, recent files via `Ctrl+,`)
-- [~] **Shortcut Mapper** (`View -> Shortcut Mapper...` searchable reference modal shipped; custom key rebinding pending)
+- [x] **Shortcut Mapper** (`View -> Shortcut Mapper...` filterable modal with click-to-rebind persistence in `config.json`)
 - [ ] **Windows 11 Context Menu (`Edit with Zpad`)** (`IExplorerCommand` COM DLL + MSIX Sparse Package)
 - [ ] **Multi-GB Paged / Sparse-Index Storage Mode** (chunked `File::seek_read` + background `memchr` line index)
 

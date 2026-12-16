@@ -10,11 +10,13 @@ pub mod search;
 pub mod transforms;
 
 pub use diff::{DiffReport, DiffRow, DiffSegment, DiffTag, diff_texts};
-pub use document::{ColumnEditorMode, ColumnNumberFormat, CursorPosition, Document, DocumentError};
+pub use document::{
+    ColumnEditorMode, ColumnNumberFormat, CursorPosition, Document, DocumentError, OutlineSymbol,
+};
 pub use encoding::{LineEnding, TextEncoding};
 pub use search::{
-    DiskSearchHit, ReplaceInFilesReport, SearchError, SearchMatch, SearchOptions, find_in_files,
-    replace_in_files, word_at_byte,
+    DiskSearchHit, ReplaceInFilesReport, SearchError, SearchMatch, SearchOptions,
+    decode_extended_escapes, find_in_files, replace_in_files, word_at_byte,
 };
 pub use transforms::{
     CaseMode, HashAlgorithm, SortMode, SummaryStats, TransformError, compute_hash,
@@ -88,6 +90,7 @@ mod tests {
         let opts = SearchOptions {
             case_sensitive: false,
             regex: false,
+            extended: false,
             whole_word: true,
         };
         let hits = doc.find_all("warn", &opts).unwrap();
@@ -330,6 +333,7 @@ mod tests {
         let opts = SearchOptions {
             case_sensitive: true,
             regex: false,
+            extended: false,
             whole_word: true,
         };
         let dry = replace_in_files(&dir, "old_name", "new_name", Some("rs"), &opts, true).unwrap();
@@ -341,5 +345,48 @@ mod tests {
         assert_eq!(wet.replacements, 1);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn new_name() {}\r\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folding_outline_readonly_extended_and_completion() {
+        let src =
+            "fn alpha_one() {\n    let val = 1;\n}\nfn alpha_two() {\n    let other = 2;\n}\n";
+        let mut doc =
+            Document::from_text("x", "lib.rs", None, src, TextEncoding::Utf8, LineEnding::Lf);
+
+        // Fold block
+        assert_eq!(doc.fold_end_line(0), Some(2));
+        assert!(doc.toggle_fold(0));
+        assert!(doc.is_line_hidden_by_fold(1));
+        assert!(doc.is_line_hidden_by_fold(2));
+        assert!(!doc.is_line_hidden_by_fold(3));
+        assert!(doc.toggle_fold(0));
+        assert!(!doc.is_line_hidden_by_fold(1));
+
+        // Outline symbols
+        let syms = doc.extract_outline();
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].name, "alpha_one");
+        assert_eq!(syms[1].line_1based, 4);
+
+        // Word completion
+        let hits = doc.complete_word_candidates("alpha_", 10);
+        assert_eq!(hits, vec!["alpha_one".to_owned(), "alpha_two".to_owned()]);
+
+        // Extended search (\n)
+        let ext_opts = SearchOptions {
+            extended: true,
+            ..Default::default()
+        };
+        let found = doc.find_all("}\nfn", &ext_opts).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(decode_extended_escapes(r"a\tb\nc"), "a\tb\nc");
+
+        // Read-only guard
+        doc.set_read_only(true);
+        doc.insert_text("MUTATE");
+        assert_eq!(doc.text(), src);
+        assert_eq!(doc.replace_all("let", "var", &ext_opts).unwrap(), 0);
+        assert_eq!(doc.text(), src);
     }
 }

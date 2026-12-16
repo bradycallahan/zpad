@@ -4,6 +4,7 @@
 pub mod ipc;
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -54,13 +55,18 @@ pub struct AppConfig {
     pub font_family: String,
     pub tab_width: usize,
     pub auto_indent: bool,
+    pub auto_close_brackets: bool,
     pub word_wrap: bool,
     pub show_whitespace: bool,
     pub show_eol: bool,
+    pub show_indent_guides: bool,
+    pub show_doc_map: bool,
+    pub show_function_list: bool,
     pub default_line_ending: LineEnding,
     pub window_width: f32,
     pub window_height: f32,
     pub recent_files: Vec<PathBuf>,
+    pub custom_shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -70,9 +76,13 @@ impl Default for AppConfig {
             font_family: "Cascadia Mono".to_owned(),
             tab_width: 4,
             auto_indent: true,
+            auto_close_brackets: true,
             word_wrap: false,
             show_whitespace: false,
             show_eol: false,
+            show_indent_guides: true,
+            show_doc_map: false,
+            show_function_list: false,
             #[cfg(windows)]
             default_line_ending: LineEnding::Crlf,
             #[cfg(not(windows))]
@@ -80,6 +90,7 @@ impl Default for AppConfig {
             window_width: 1180.0,
             window_height: 770.0,
             recent_files: Vec::new(),
+            custom_shortcuts: BTreeMap::new(),
         }
     }
 }
