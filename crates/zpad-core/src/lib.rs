@@ -2,12 +2,14 @@
 //!
 //! Zero GUI dependencies. Every operation is unit-testable headlessly.
 
+pub mod diff;
 pub mod document;
 pub mod encoding;
 pub mod history;
 pub mod search;
 pub mod transforms;
 
+pub use diff::{DiffReport, DiffRow, DiffTag, diff_texts};
 pub use document::{CursorPosition, Document, DocumentError};
 pub use encoding::{LineEnding, TextEncoding};
 pub use search::{SearchError, SearchMatch, SearchOptions};
@@ -170,5 +172,19 @@ mod tests {
         assert_eq!(doc.cursor_position().line, 2);
         doc.move_current_line(true);
         assert_eq!(doc.text(), "  alpha\ngamma\nbeta\n");
+
+        // Bookmarks & triage
+        doc.goto_line(1);
+        doc.toggle_bookmark_at_cursor();
+        doc.goto_line(3);
+        doc.toggle_bookmark_at_cursor();
+        assert_eq!(doc.copy_bookmarked_lines(), "  alpha\nbeta");
+        assert!(doc.jump_bookmark(true));
+        assert_eq!(doc.cursor_position().line, 1);
+
+        // Diff
+        let rep = diff_texts("a\nb\nc\n", "a\nx\nc\nd\n");
+        assert_eq!(rep.deleted_lines, 1);
+        assert_eq!(rep.inserted_lines, 2);
     }
 }

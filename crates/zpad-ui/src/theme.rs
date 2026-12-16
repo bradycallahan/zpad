@@ -13,6 +13,7 @@ pub mod metrics {
     pub const TITLE_BAR_HEIGHT: f32 = 34.0;
     pub const TAB_BAR_HEIGHT: f32 = 32.0;
     pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+    pub const SEARCH_RESULTS_HEIGHT: f32 = 186.0;
     pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 14.0;
     pub const UI_FONT_SIZE: f32 = 12.5;
     pub const CAPTION_FONT_SIZE: f32 = 11.5;
@@ -30,6 +31,8 @@ pub struct ZpadPalette {
     pub bg_selection: Color,
     pub bg_match: Color,
     pub bg_match_active: Color,
+    pub diff_added_bg: Color,
+    pub diff_removed_bg: Color,
     pub border_subtle: Color,
     pub border_focus: Color,
     pub text_primary: Color,
@@ -55,6 +58,8 @@ impl ZpadPalette {
         bg_selection: Color::from_rgba(0.149, 0.310, 0.471, 0.55),
         bg_match: Color::from_rgba(0.976, 0.451, 0.086, 0.24),
         bg_match_active: Color::from_rgba(0.976, 0.451, 0.086, 0.52),
+        diff_added_bg: Color::from_rgba(0.133, 0.773, 0.369, 0.14),
+        diff_removed_bg: Color::from_rgba(0.937, 0.267, 0.267, 0.15),
         border_subtle: color!(0x263044),
         border_focus: color!(0xF97316),
         text_primary: color!(0xE6ECF5),
@@ -79,6 +84,8 @@ impl ZpadPalette {
         bg_selection: Color::from_rgba(0.749, 0.859, 0.996, 0.75),
         bg_match: Color::from_rgba(0.992, 0.729, 0.455, 0.45),
         bg_match_active: Color::from_rgba(0.976, 0.451, 0.086, 0.42),
+        diff_added_bg: Color::from_rgba(0.086, 0.639, 0.290, 0.13),
+        diff_removed_bg: Color::from_rgba(0.863, 0.149, 0.149, 0.12),
         border_subtle: color!(0xCBD5E1),
         border_focus: color!(0xEA580C),
         text_primary: color!(0x0F172A),
@@ -118,9 +125,30 @@ impl ZpadPalette {
     }
 }
 
+pub fn window_frame_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.bg_canvas)),
+        border: Border {
+            color: p.border_subtle,
+            width: 1.0,
+            radius: Radius::default(),
+        },
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
 pub fn chrome_bar_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(p.bg_chrome)),
+        text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn canvas_surface_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(p.bg_canvas)),
         text_color: Some(p.text_primary),
         ..Default::default()
     }
@@ -135,11 +163,18 @@ pub fn menu_popup_style(p: ZpadPalette) -> impl Fn(&Theme) -> container::Style {
             radius: Radius::from(6.0),
         },
         shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-            offset: Vector::new(0.0, 6.0),
-            blur_radius: 16.0,
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.38),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 20.0,
         },
         text_color: Some(p.text_primary),
+        ..Default::default()
+    }
+}
+
+pub fn diff_row_style(bg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
         ..Default::default()
     }
 }
@@ -196,6 +231,33 @@ pub fn menu_item_style(p: ZpadPalette) -> impl Fn(&Theme, button::Status) -> but
                 Some(Background::Color(p.bg_hover))
             }
             _ => None,
+        };
+        button::Style {
+            background: bg,
+            text_color: p.text_primary,
+            border: Border {
+                radius: Radius::from(4.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn palette_row_style(
+    p: ZpadPalette,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let bg = if selected {
+            Some(Background::Color(p.bg_hover))
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(Background::Color(p.bg_active_line))
+                }
+                _ => None,
+            }
         };
         button::Style {
             background: bg,

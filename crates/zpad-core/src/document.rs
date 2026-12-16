@@ -4,6 +4,7 @@ use crate::encoding::{LineEnding, TextEncoding, decode_bytes, encode_text};
 use crate::history::{CoalesceKind, History, TextEdit, Transaction};
 use crate::search::{SearchError, SearchMatch, SearchOptions, find_all};
 use crop::Rope;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,8 @@ pub struct Document {
     cursor_byte: usize,
     selection_anchor: Option<usize>,
     preferred_col: Option<usize>,
+    bookmarks: BTreeSet<usize>,
+    revision: u64,
     history: History,
 }
 
@@ -56,6 +59,8 @@ impl Document {
             cursor_byte: 0,
             selection_anchor: None,
             preferred_col: None,
+            bookmarks: BTreeSet::new(),
+            revision: 0,
             history: History::new(),
         }
     }
@@ -80,6 +85,8 @@ impl Document {
             cursor_byte: 0,
             selection_anchor: None,
             preferred_col: None,
+            bookmarks: BTreeSet::new(),
+            revision: 0,
             history: History::new(),
         }
     }
@@ -188,6 +195,98 @@ impl Document {
 
     pub fn byte_len(&self) -> usize {
         self.rope.byte_len()
+    }
+
+    /// Monotonic edit counter incremented on every buffer change (used by caches).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Check whether 0-based `line_idx` is bookmarked.
+    pub fn is_bookmarked(&self, line_idx: usize) -> bool {
+        self.bookmarks.contains(&line_idx)
+    }
+
+    pub fn bookmark_count(&self) -> usize {
+        self.bookmarks.len()
+    }
+
+    /// Toggle bookmark on 0-based `line_idx`.
+    pub fn toggle_bookmark(&mut self, line_idx: usize) {
+        let idx = line_idx.min(self.line_count().saturating_sub(1));
+        if !self.bookmarks.remove(&idx) {
+            self.bookmarks.insert(idx);
+        }
+    }
+
+    /// Toggle bookmark on the cursor's current line (`Ctrl+F2`).
+    pub fn toggle_bookmark_at_cursor(&mut self) {
+        let line_idx = self.line_of_byte(self.cursor_byte);
+        self.toggle_bookmark(line_idx);
+    }
+
+    /// Jump to the next/previous bookmarked line (`F2` / `Shift+F2`).
+    pub fn jump_bookmark(&mut self, forward: bool) -> bool {
+        if self.bookmarks.is_empty() {
+            return false;
+        }
+        let cur = self.line_of_byte(self.cursor_byte);
+        let target = if forward {
+            self.bookmarks
+                .range((cur + 1)..)
+                .next()
+                .or_else(|| self.bookmarks.iter().next())
+                .copied()
+        } else {
+            self.bookmarks
+                .range(..cur)
+                .next_back()
+                .or_else(|| self.bookmarks.iter().next_back())
+                .copied()
+        };
+        if let Some(line) = target {
+            self.goto_line(line + 1);
+            return true;
+        }
+        false
+    }
+
+    pub fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
+    }
+
+    /// Extract all bookmarked lines joined by `\n`.
+    pub fn copy_bookmarked_lines(&self) -> String {
+        self.bookmarks
+            .iter()
+            .filter_map(|&idx| self.line_text(idx))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Delete all bookmarked lines (or keep only bookmarked lines when `keep_only_bookmarked` is true).
+    pub fn filter_bookmarked_lines(&mut self, keep_only_bookmarked: bool) -> usize {
+        let total = self.line_count();
+        let mut kept = Vec::new();
+        let mut removed = 0usize;
+        for idx in 0..total {
+            let marked = self.bookmarks.contains(&idx);
+            let keep = if keep_only_bookmarked {
+                marked
+            } else {
+                !marked
+            };
+            if keep {
+                kept.push(self.line_text(idx).unwrap_or_default());
+            } else {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.bookmarks.clear();
+            self.replace_all_text(&kept.join("\n"));
+        }
+        removed
     }
 
     /// Total logical line count (always at least 1, even for an empty buffer).
@@ -300,6 +399,9 @@ impl Document {
         let cursor_before = self.cursor_byte;
         let cursor_after = new_text_lf.len().min(self.cursor_byte);
         self.rope.replace(0..self.rope.byte_len(), new_text_lf);
+        self.revision += 1;
+        let total_lines = self.line_count();
+        self.bookmarks.retain(|&b| b < total_lines);
         self.cursor_byte = self.clamp_to_char_boundary(cursor_after);
         self.selection_anchor = None;
         self.preferred_col = None;
@@ -889,6 +991,9 @@ impl Document {
         out.push_str(&src[last..]);
 
         self.rope.replace(0..self.rope.byte_len(), &out);
+        self.revision += 1;
+        let total_lines = self.line_count();
+        self.bookmarks.retain(|&b| b < total_lines);
         let cursor_after = self.clamp_to_char_boundary(cursor_before.min(self.rope.byte_len()));
         self.cursor_byte = cursor_after;
         self.selection_anchor = None;
@@ -916,6 +1021,9 @@ impl Document {
         let cursor_before = self.cursor_byte;
         let deleted = self.rope.byte_slice(start..end).to_string();
         self.rope.replace(start..end, inserted);
+        self.revision += 1;
+        let total_lines = self.line_count();
+        self.bookmarks.retain(|&b| b < total_lines);
         let cursor_after = start + inserted.len();
         self.cursor_byte = cursor_after;
         self.selection_anchor = None;
@@ -937,6 +1045,9 @@ impl Document {
             let end = edit.offset + edit.deleted.len();
             self.rope.replace(edit.offset..end, &edit.inserted);
         }
+        self.revision += 1;
+        let total_lines = self.line_count();
+        self.bookmarks.retain(|&b| b < total_lines);
         self.cursor_byte = self.clamp_to_char_boundary(tx.cursor_after);
         self.selection_anchor = None;
         self.preferred_col = None;

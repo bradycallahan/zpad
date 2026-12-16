@@ -1,8 +1,5 @@
-//! Custom virtualized text editor widget with synchronized line-number gutter.
-//!
-//! Reads only the visible viewport lines from `zpad_core::Document`, enabling
-//! smooth scrolling, line numbers, search match highlights, and Notepad++ keyboard
-//! ergonomics without copying large files into a separate UI buffer.
+//! Custom virtualized text editor widget with synchronized line-number gutter,
+//! bookmarks, whitespace guides, and viewport-cached syntax highlighting.
 
 use crate::theme::ZpadPalette;
 use iced::advanced::Shell;
@@ -20,14 +17,17 @@ use iced::window;
 use iced::{
     Background, Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme,
 };
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 use zpad_core::{Document, SearchMatch};
+use zpad_highlight::{HighlightCache, HighlightSpan, SyntaxLanguage};
 
 const CARET_BLINK_MS: u128 = 530;
 const SCROLLBAR_WIDTH: f32 = 10.0;
 const MAX_RENDER_LINE_BYTES: usize = 8_192;
 const TAB_WIDTH: usize = 4;
+const BOOKMARK_MARGIN_W: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveKind {
@@ -51,6 +51,7 @@ pub enum EditorEvent {
     SetCursor { byte: usize, extend: bool },
     SelectWordAt(usize),
     SelectLineAt(usize),
+    ToggleBookmark(usize),
     Move(MoveKind, bool),
     InsertText(String),
     InsertNewline,
@@ -110,19 +111,28 @@ impl Default for EditorViewState {
 pub struct EditorView<'a, Message> {
     doc: &'a Document,
     palette: ZpadPalette,
+    dark_mode: bool,
     font_size: f32,
     focused: bool,
+    show_whitespace: bool,
+    syntax_lang: &'a SyntaxLanguage,
+    highlight_cache: &'a RefCell<HighlightCache>,
     matches: &'a [SearchMatch],
     active_match: Option<usize>,
     on_event: Box<dyn Fn(EditorEvent) -> Message + 'a>,
 }
 
 impl<'a, Message> EditorView<'a, Message> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         doc: &'a Document,
         palette: ZpadPalette,
+        dark_mode: bool,
         font_size: f32,
         focused: bool,
+        show_whitespace: bool,
+        syntax_lang: &'a SyntaxLanguage,
+        highlight_cache: &'a RefCell<HighlightCache>,
         matches: &'a [SearchMatch],
         active_match: Option<usize>,
         on_event: impl Fn(EditorEvent) -> Message + 'a,
@@ -130,8 +140,12 @@ impl<'a, Message> EditorView<'a, Message> {
         Self {
             doc,
             palette,
+            dark_mode,
             font_size,
             focused,
+            show_whitespace,
+            syntax_lang,
+            highlight_cache,
             matches,
             active_match,
             on_event: Box::new(on_event),
@@ -145,7 +159,7 @@ impl<'a, Message> EditorView<'a, Message> {
     fn gutter_width(&self, cell_width: f32) -> f32 {
         let digits = self.doc.line_count().max(10).ilog10() as usize + 1;
         let col_digits = digits.max(3) as f32;
-        (col_digits * cell_width + 26.0).ceil()
+        (BOOKMARK_MARGIN_W + col_digits * cell_width + 14.0).ceil()
     }
 }
 
@@ -197,7 +211,6 @@ where
         let total_lines = self.doc.line_count() as f32;
         let max_scroll = (total_lines - visible_lines + 2.0).max(0.0);
 
-        // Keep viewport anchored cleanly when switching tabs or moving cursor
         let cursor_byte = self.doc.cursor_byte();
         let doc_changed = state.last_doc_id != self.doc.id();
         if doc_changed || cursor_byte != state.last_cursor_byte {
@@ -317,7 +330,6 @@ where
                     shell.publish((self.on_event)(EditorEvent::Focus));
                     state.blink_epoch = Instant::now();
 
-                    // Check scrollbar click
                     if total_lines > visible_lines && pos.x >= bounds.width - SCROLLBAR_WIDTH - 2.0
                     {
                         state.is_dragging_scrollbar = true;
@@ -336,7 +348,14 @@ where
                     let clicked_line = ((state.scroll_line + pos.y / line_h).floor() as usize)
                         .min(total_lines.saturating_sub(1));
 
-                    // Gutter click selects entire line
+                    // Left bookmark margin click toggles bookmark
+                    if pos.x < BOOKMARK_MARGIN_W {
+                        shell.publish((self.on_event)(EditorEvent::ToggleBookmark(clicked_line)));
+                        shell.capture_event();
+                        return;
+                    }
+
+                    // Line number click selects entire line
                     if pos.x < gutter_w {
                         let start = self.doc.line_start_byte(clicked_line);
                         shell.publish((self.on_event)(EditorEvent::SelectLineAt(start)));
@@ -636,7 +655,7 @@ where
         let active_line_idx = self.doc.cursor_position().line - 1;
         let selection = self.doc.selection_range();
 
-        // 1. Editor background & Gutter background
+        // 1. Backgrounds
         renderer.fill_quad(
             Quad {
                 bounds,
@@ -658,19 +677,27 @@ where
         );
         let text_origin_x = bounds.x + gutter_w + 10.0 - state.scroll_x;
 
-        // 2. Visible lines (highlights + line numbers + text)
+        // 2. Fetch viewport rows & viewport-cached syntax spans
         let rows = self
             .doc
             .viewport_lines(first_line, visible_count, MAX_RENDER_LINE_BYTES);
+        let syntax_rows = self.highlight_cache.borrow_mut().highlight_viewport(
+            self.doc,
+            self.doc.revision(),
+            self.syntax_lang,
+            self.dark_mode,
+            first_line,
+            &rows,
+        );
 
         renderer.with_layer(bounds, |renderer| {
+            // Gutter pass (active line highlight, active bar, bookmark dot, line number)
             for (rel, (line_idx, _line_str, _truncated)) in rows.iter().enumerate() {
                 let y = bounds.y + rel as f32 * line_h - y_sub;
                 if y + line_h < bounds.y || y > bounds.y + bounds.height {
                     continue;
                 }
 
-                // Active line highlight across both gutter & editor
                 if *line_idx == active_line_idx {
                     renderer.fill_quad(
                         Quad {
@@ -682,13 +709,39 @@ where
                         },
                         Background::Color(p.bg_active_line),
                     );
+                    // Crisp 2 px Rust-orange active indicator bar on gutter left edge
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(Point::new(bounds.x, y), Size::new(2.5, line_h)),
+                            ..Quad::default()
+                        },
+                        Background::Color(p.accent_primary),
+                    );
                 }
 
-                // Line number in gutter
+                // Bookmark indicator in left gutter margin
+                if self.doc.is_bookmarked(*line_idx) {
+                    let dot_sz = 7.0;
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: Rectangle::new(
+                                Point::new(bounds.x + 5.5, y + (line_h - dot_sz) * 0.5),
+                                Size::new(dot_sz, dot_sz),
+                            ),
+                            border: Border {
+                                radius: Radius::from(3.5),
+                                ..Border::default()
+                            },
+                            ..Quad::default()
+                        },
+                        Background::Color(p.accent_primary),
+                    );
+                }
+
                 renderer.fill_text(
                     Text {
                         content: (line_idx + 1).to_string(),
-                        bounds: Size::new((gutter_w - 12.0).max(16.0), line_h),
+                        bounds: Size::new((gutter_w - BOOKMARK_MARGIN_W - 10.0).max(16.0), line_h),
                         size: Pixels((self.font_size - 1.5).max(10.0)),
                         line_height: text::LineHeight::Absolute(Pixels(line_h)),
                         font: Font::MONOSPACE,
@@ -697,7 +750,7 @@ where
                         shaping: text::Shaping::Basic,
                         wrapping: text::Wrapping::None,
                     },
-                    Point::new(bounds.x + gutter_w - 12.0, y + line_h * 0.5),
+                    Point::new(bounds.x + gutter_w - 10.0, y + line_h * 0.5),
                     if *line_idx == active_line_idx {
                         p.text_primary
                     } else {
@@ -707,8 +760,31 @@ where
                 );
             }
 
-            // Text layer clipped strictly to text_area (right of gutter)
+            // Text area pass
             renderer.with_layer(text_area, |renderer| {
+                // Subtle empty-buffer shortcut hint
+                if self.doc.byte_len() == 0 {
+                    renderer.fill_text(
+                        Text {
+                            content: "Start typing  ·  Ctrl+O Open  ·  Ctrl+F Find  ·  Ctrl+Shift+P Commands  ·  Ctrl+F2 Bookmark".to_owned(),
+                            bounds: Size::new(10_000.0, line_h),
+                            size: Pixels((self.font_size - 1.0).max(11.0)),
+                            line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                            font: Font::DEFAULT,
+                            align_x: text::Alignment::Left,
+                            align_y: alignment::Vertical::Center,
+                            shaping: text::Shaping::Basic,
+                            wrapping: text::Wrapping::None,
+                        },
+                        Point::new(text_origin_x, bounds.y + line_h * 0.5),
+                        Color {
+                            a: 0.48,
+                            ..p.text_muted
+                        },
+                        text_area,
+                    );
+                }
+
                 for (rel, (line_idx, line_str, _truncated)) in rows.iter().enumerate() {
                     let y = bounds.y + rel as f32 * line_h - y_sub;
                     if y + line_h < bounds.y || y > bounds.y + bounds.height {
@@ -716,9 +792,8 @@ where
                     }
 
                     let (line_start_byte, line_end_byte) = self.doc.line_content_range(*line_idx);
-                    let expanded = expand_tabs(line_str);
 
-                    // Selection highlight on this line
+                    // Selection highlight
                     if let Some((sel_a, sel_b)) = selection
                         && sel_a <= line_end_byte
                         && sel_b >= line_start_byte
@@ -746,7 +821,7 @@ where
                         }
                     }
 
-                    // Search match highlights on this line
+                    // Search match highlights
                     for (m_idx, m) in self.matches.iter().enumerate() {
                         if m.end <= line_start_byte || m.start >= line_end_byte {
                             continue;
@@ -780,24 +855,86 @@ where
                         }
                     }
 
-                    // Line text
-                    if !expanded.is_empty() {
-                        renderer.fill_text(
-                            Text {
-                                content: expanded,
-                                bounds: Size::new(100_000.0, line_h),
-                                size: Pixels(self.font_size),
-                                line_height: text::LineHeight::Absolute(Pixels(line_h)),
-                                font: Font::MONOSPACE,
-                                align_x: text::Alignment::Left,
-                                align_y: alignment::Vertical::Center,
-                                shaping: text::Shaping::Auto,
-                                wrapping: text::Wrapping::None,
-                            },
-                            Point::new(text_origin_x, y + line_h * 0.5),
-                            p.text_primary,
-                            text_area,
-                        );
+                    // Whitespace guides (`·` and `→`)
+                    if self.show_whitespace && !line_str.is_empty() {
+                        let guides = whitespace_guide_line(line_str);
+                        if !guides.is_empty() {
+                            renderer.fill_text(
+                                Text {
+                                    content: guides,
+                                    bounds: Size::new(100_000.0, line_h),
+                                    size: Pixels(self.font_size),
+                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                    font: Font::MONOSPACE,
+                                    align_x: text::Alignment::Left,
+                                    align_y: alignment::Vertical::Center,
+                                    shaping: text::Shaping::Auto,
+                                    wrapping: text::Wrapping::None,
+                                },
+                                Point::new(text_origin_x, y + line_h * 0.5),
+                                Color {
+                                    a: 0.42,
+                                    ..p.text_muted
+                                },
+                                text_area,
+                            );
+                        }
+                    }
+
+                    // Syntax-highlighted spans (or plain line fallback)
+                    let spans: &[HighlightSpan] =
+                        syntax_rows.get(rel).map(Vec::as_slice).unwrap_or(&[]);
+                    if spans.is_empty() {
+                        let expanded = expand_tabs(line_str);
+                        if !expanded.is_empty() {
+                            renderer.fill_text(
+                                Text {
+                                    content: expanded,
+                                    bounds: Size::new(100_000.0, line_h),
+                                    size: Pixels(self.font_size),
+                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                    font: Font::MONOSPACE,
+                                    align_x: text::Alignment::Left,
+                                    align_y: alignment::Vertical::Center,
+                                    shaping: text::Shaping::Auto,
+                                    wrapping: text::Wrapping::None,
+                                },
+                                Point::new(text_origin_x, y + line_h * 0.5),
+                                p.text_primary,
+                                text_area,
+                            );
+                        }
+                    } else {
+                        for span in spans {
+                            let s = span.byte_start.min(line_str.len());
+                            let e = span.byte_end.min(line_str.len());
+                            if e <= s {
+                                continue;
+                            }
+                            let col = visual_column_of(&line_str[..s]);
+                            let chunk = expand_tabs_from(&line_str[s..e], col);
+                            if chunk.trim().is_empty() {
+                                continue;
+                            }
+                            let sx = text_origin_x + col as f32 * state.cell_width;
+                            let color = Color::from_rgb8(span.rgb[0], span.rgb[1], span.rgb[2]);
+                            renderer.fill_text(
+                                Text {
+                                    content: chunk,
+                                    bounds: Size::new(100_000.0, line_h),
+                                    size: Pixels(self.font_size),
+                                    line_height: text::LineHeight::Absolute(Pixels(line_h)),
+                                    font: Font::MONOSPACE,
+                                    align_x: text::Alignment::Left,
+                                    align_y: alignment::Vertical::Center,
+                                    shaping: text::Shaping::Auto,
+                                    wrapping: text::Wrapping::None,
+                                },
+                                Point::new(sx, y + line_h * 0.5),
+                                color,
+                                text_area,
+                            );
+                        }
                     }
 
                     // Blinking caret
@@ -805,8 +942,9 @@ where
                         let elapsed = state.now.duration_since(state.blink_epoch).as_millis();
                         if (elapsed / CARET_BLINK_MS).is_multiple_of(2) {
                             let cur_byte = self.doc.cursor_byte();
-                            let rel_byte =
-                                cur_byte.saturating_sub(line_start_byte).min(line_str.len());
+                            let rel_byte = cur_byte
+                                .saturating_sub(line_start_byte)
+                                .min(line_str.len());
                             let caret_col = visual_column_of(&line_str[..rel_byte]);
                             let cx = text_origin_x + caret_col as f32 * state.cell_width;
                             renderer.fill_quad(
@@ -836,7 +974,7 @@ where
                 Background::Color(p.border_subtle),
             );
 
-            // 4. Minimal vertical scrollbar when document exceeds viewport
+            // 4. Vertical scrollbar thumb when document exceeds viewport
             let vis = (bounds.height / line_h).floor().max(1.0);
             if total_lines as f32 > vis {
                 let max_s = (total_lines as f32 - vis + 2.0).max(1.0);
@@ -912,11 +1050,15 @@ impl<'a, Message> EditorView<'a, Message> {
 }
 
 fn expand_tabs(s: &str) -> String {
+    expand_tabs_from(s, 0)
+}
+
+fn expand_tabs_from(s: &str, start_col: usize) -> String {
     if !s.contains('\t') {
         return s.to_owned();
     }
     let mut out = String::with_capacity(s.len() + 16);
-    let mut col = 0usize;
+    let mut col = start_col;
     for g in s.graphemes(true) {
         if g == "\t" {
             let spaces = TAB_WIDTH - (col % TAB_WIDTH);
@@ -926,6 +1068,28 @@ fn expand_tabs(s: &str) -> String {
             col += spaces;
         } else {
             out.push_str(g);
+            col += 1;
+        }
+    }
+    out
+}
+
+fn whitespace_guide_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut col = 0usize;
+    for g in s.graphemes(true) {
+        if g == " " {
+            out.push('·');
+            col += 1;
+        } else if g == "\t" {
+            let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+            out.push('→');
+            for _ in 1..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push(' ');
             col += 1;
         }
     }

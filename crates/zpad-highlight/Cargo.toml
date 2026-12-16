@@ -1,0 +1,11 @@
+[package]
+name = "zpad-highlight"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Viewport-cached syntax highlighting with large-file circuit breakers for Zpad"
+
+[dependencies]
+syntect.workspace = true
+zpad-core = { path = "../zpad-core" }

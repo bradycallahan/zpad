@@ -37,6 +37,8 @@ Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, 
 | `bg.selection` | `#264F78` (55% alpha) | Text selection highlight |
 | `bg.match` | `#F97316` (28% alpha) | Non-active search match highlight |
 | `bg.match_active` | `#F97316` (55% alpha) | Current active search match highlight |
+| `diff.added` | `#22C55E` (14% alpha) | Added lines in side-by-side Tab Compare |
+| `diff.removed` | `#EF4444` (15% alpha) | Removed / changed lines in side-by-side Tab Compare |
 | `border.subtle` | `#263044` | 1 px dividers between chrome, gutter, and canvas |
 | `border.focus` | `#F97316` | Focused input borders (Find/Replace, Command Palette) |
 | `text.primary` | `#E6ECF5` | Primary editor & UI foreground |
@@ -62,6 +64,8 @@ Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, 
 | `bg.selection` | `#BFDBFE` (75% alpha) | Text selection highlight |
 | `bg.match` | `#FDBA74` (45% alpha) | Non-active search match |
 | `bg.match_active` | `#F97316` (45% alpha) | Active search match |
+| `diff.added` | `#16A34A` (13% alpha) | Added lines in side-by-side Tab Compare |
+| `diff.removed` | `#DC2626` (12% alpha) | Removed / changed lines in side-by-side Tab Compare |
 | `border.subtle` | `#CBD5E1` | 1 px dividers |
 | `border.focus` | `#EA580C` | Focused input borders |
 | `text.primary` | `#0F172A` | Primary editor & UI foreground |
@@ -88,11 +92,12 @@ Zpad ships with two first-class built-in themes from Day 1: **Zpad Slate (Dark, 
 - `UI Body / Tabs / Inputs`: `13 px` (line-height `18 px`)
 - `Editor Default`: `14 px` (line-height `1.45×` = ~`20 px`, user-zoomable `9 px`–`48 px`)
 - **Chrome Heights & Integrated Layout (Compact Utility Density)**:
-  - **Custom Integrated Title Bar (`34 px`)**: Frameless window chrome hosting the `18×18` Zpad emblem, flat menu triggers (`File`, `Edit`, `Search`, `View`, `Tools`), draggable centered title (`<file> — Zpad`), and native-proportioned Windows 11 caption buttons (`—`, `□`, `✕` with `#C42B1C` close hover). All global file/edit/search/view/tools actions live inside these dropdown menus rather than cluttered toolbar pills.
-  - **Tab Strip (`32 px`)**: Pure document tabs + `+` button. Active tab uses `bg.canvas` (merging seamlessly with the editor below) and a crisp `2 px` top bar in `accent.primary`; inactive tabs sit on `bg.chrome` with `1 px` vertical separators and `status.dirty` (`●`) markers.
-  - **Line-Number Gutter**: Synchronized dynamic-width gutter (`bg.gutter`, `1 px` `border.subtle` divider), right-aligned tabular monospace line numbers (`text.muted`, active line highlighted in `text.primary`), and `bg.active_line` spanning gutter + editor canvas.
-  - **Find/Replace & Go-To-Line Strip**: Slim on-demand strip only shown when invoked (`Ctrl+F`, `Ctrl+H`, `Ctrl+G`), `4 px` border radius on inputs, `4 px` gap between toggle pills (`Aa` Case, `.*` Regex, `\b` Whole Word).
-  - **Status Bar (`24 px`)**: Monospace-aligned numeric segments (`Ln X, Col Y   Sel Z` | `N lines · Size` | Zoom `%` | `CRLF`/`LF` | `UTF-8`), clickable for quick zoom reset and EOL/encoding switching.
+  - **Custom Integrated Title Bar (`34 px`)**: Frameless `1 px`-bordered window chrome hosting the `18×18` Zpad emblem, flat menu triggers (`File`, `Edit`, `Search`, `View`, `Tools`, `Compare`), draggable centered title (`<file> — Zpad`), and pixel-accurate Canvas-drawn `1.25 px` vector caption buttons (`46×34`, `#C42B1C` close hover).
+  - **Tab Strip (`32 px`)**: Pure document tabs + Canvas `+` button. Active tab uses `bg.canvas` with zero bottom border (merging seamlessly into the editor canvas) and a crisp `2 px` top bar in `accent.primary`; inactive tabs sit on `bg.chrome` with `1 px` bottom/side dividers and `status.dirty` (`●`) markers.
+  - **Line-Number Gutter**: Synchronized dynamic-width gutter (`bg.gutter`, `1 px` `border.subtle` divider), `2.5 px` Rust-orange active-line edge indicator, clickable `7 px` Rust-orange bookmark dots in the left margin, and right-aligned tabular monospace line numbers.
+  - **Find/Replace, Go-To-Line & Command Palette**: Slim on-demand Find/Replace (`Ctrl+F`/`Ctrl+H`) and Go-To-Line (`Ctrl+G`) strips, plus a centered `500 px` Command Palette (`Ctrl+Shift+P`) with fuzzy command/transform/language/tab filtering.
+  - **Dockable Search Results Drawer (`186 px`) & Tab Compare**: Bottom results list for `Find All in Open Tabs` (`Ctrl+Shift+F`) and aligned side-by-side diff view (`Compare` menu / `Ctrl+Alt+C`).
+  - **Status Bar (`24 px`)**: Monospace-aligned numeric segments (`Ln X, Col Y   Sel Z` | `N lines · Size` | `Bookmarks: N` | Syntax Language | Zoom `%` | `CRLF`/`LF` | `UTF-8`), clickable for quick language, zoom, EOL, and encoding switching.
   - **Scrollbar**: `10 px` track with subtle thumb (`text.muted` at 45% alpha); no intrusive minimap by default.
 
 ---
