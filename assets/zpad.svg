@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="48" x2="0" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2131"/>
+      <stop offset="100%" stop-color="#0E121C"/>
+    </linearGradient>
+    <linearGradient id="tileRim" x1="0" y1="48" x2="0" y2="976" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3E4E6E" stop-opacity="0.63"/>
+      <stop offset="100%" stop-color="#232C40" stop-opacity="0.63"/>
+    </linearGradient>
+    <linearGradient id="pageBg" x1="0" y1="156" x2="0" y2="868" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#252F44"/>
+      <stop offset="100%" stop-color="#1B2233"/>
+    </linearGradient>
+    <linearGradient id="flapGrad" x1="696" y1="156" x2="836" y2="296" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8A3D"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="zGrad" x1="0" y1="328" x2="0" y2="726" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F4"/>
+    </linearGradient>
+    <linearGradient id="caretGrad" x1="0" y1="602" x2="0" y2="726" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+    <clipPath id="pageClip">
+      <path d="M 244 156 L 696 156 L 836 296 L 836 812 A 56 56 0 0 1 780 868 L 244 868 A 56 56 0 0 1 188 812 L 188 212 A 56 56 0 0 1 244 156 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Outer native app tile -->
+  <rect x="48" y="48" width="928" height="928" rx="204" fill="url(#tileBg)" stroke="url(#tileRim)" stroke-width="12"/>
+
+  <!-- Inner scratchpad sheet with dog-ear cut -->
+  <path d="M 244 156 L 696 156 L 836 296 L 836 812 A 56 56 0 0 1 780 868 L 244 868 A 56 56 0 0 1 188 812 L 188 212 A 56 56 0 0 1 244 156 Z"
+        fill="url(#pageBg)" stroke="#52668E" stroke-opacity="0.51" stroke-width="8"/>
+
+  <!-- Subtle editor gutter line -->
+  <rect x="246" y="252" width="8" height="520" rx="4" fill="#4A5C80" fill-opacity="0.43" clip-path="url(#pageClip)"/>
+
+  <!-- Folded Rust-orange corner -->
+  <polygon points="696,156 696,296 836,296" fill="url(#flapGrad)"/>
+
+  <!-- Subtle drop shadow for Z -->
+  <path d="M 326 378 L 636 378 L 326 696 L 586 696" fill="none" stroke="#080B12" stroke-opacity="0.37"
+        stroke-width="80" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Crisp geometric Z -->
+  <path d="M 326 368 L 636 368 L 326 686 L 586 686" fill="none" stroke="url(#zGrad)"
+        stroke-width="80" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Editor block caret -->
+  <rect x="672" y="602" width="48" height="124" rx="14" fill="url(#caretGrad)"/>
+</svg>
