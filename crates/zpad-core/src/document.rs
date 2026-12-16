@@ -2,7 +2,7 @@
 
 use crate::encoding::{LineEnding, TextEncoding, decode_bytes, encode_text};
 use crate::history::{CoalesceKind, History, TextEdit, Transaction};
-use crate::search::{SearchError, SearchMatch, SearchOptions, find_all};
+use crate::search::{SearchError, SearchMatch, SearchOptions, find_all, find_next, word_at_byte};
 use crop::Rope;
 use std::collections::BTreeSet;
 use std::fs;
@@ -39,6 +39,7 @@ pub struct Document {
     had_lossy_bytes: bool,
     cursor_byte: usize,
     selection_anchor: Option<usize>,
+    extra_cursors: Vec<(usize, Option<usize>)>,
     preferred_col: Option<usize>,
     bookmarks: BTreeSet<usize>,
     revision: u64,
@@ -58,6 +59,7 @@ impl Document {
             had_lossy_bytes: false,
             cursor_byte: 0,
             selection_anchor: None,
+            extra_cursors: Vec::new(),
             preferred_col: None,
             bookmarks: BTreeSet::new(),
             revision: 0,
@@ -84,6 +86,7 @@ impl Document {
             had_lossy_bytes: false,
             cursor_byte: 0,
             selection_anchor: None,
+            extra_cursors: Vec::new(),
             preferred_col: None,
             bookmarks: BTreeSet::new(),
             revision: 0,
@@ -540,6 +543,7 @@ impl Document {
         self.bookmarks.retain(|&b| b < total_lines);
         self.cursor_byte = self.clamp_to_char_boundary(cursor_after);
         self.selection_anchor = None;
+        self.extra_cursors.clear();
         self.preferred_col = None;
         self.history.push(Transaction {
             edits: vec![TextEdit {
@@ -567,6 +571,7 @@ impl Document {
             self.selection_anchor = None;
         }
         self.cursor_byte = clamped;
+        self.extra_cursors.clear();
         self.preferred_col = None;
     }
 
@@ -577,7 +582,185 @@ impl Document {
             Some(self.clamp_to_char_boundary(anchor))
         };
         self.cursor_byte = self.clamp_to_char_boundary(head);
+        self.extra_cursors.clear();
         self.preferred_col = None;
+    }
+
+    /// Number of active cursors (1 primary + extra cursors).
+    pub fn cursor_count(&self) -> usize {
+        1 + self.extra_cursors.len()
+    }
+
+    /// Collapse multi-cursors back down to the primary cursor (`Escape`).
+    pub fn clear_extra_cursors(&mut self) {
+        self.extra_cursors.clear();
+    }
+
+    /// Add an independent cursor at `byte` (`Ctrl+Click`).
+    pub fn add_cursor_at(&mut self, byte: usize) {
+        let clamped = self.clamp_to_char_boundary(byte);
+        if clamped == self.cursor_byte && self.selection_anchor.is_none() {
+            return;
+        }
+        if !self.extra_cursors.iter().any(|&(h, _)| h == clamped) {
+            self.extra_cursors.push((clamped, None));
+        }
+        self.normalize_cursors();
+    }
+
+    /// Add a cursor directly above or below each active cursor (`Ctrl+Alt+Up/Down`).
+    pub fn add_cursor_vertical(&mut self, down: bool) {
+        let mut added = Vec::new();
+        for &(head, _) in std::iter::once(&(self.cursor_byte, self.selection_anchor))
+            .chain(self.extra_cursors.iter())
+        {
+            let line_idx = self.line_of_byte(head);
+            let line_start = self.line_start_byte(line_idx);
+            let col = self
+                .rope
+                .byte_slice(line_start..head)
+                .to_string()
+                .graphemes(true)
+                .count();
+            let total = self.line_count();
+            let target_line = if down {
+                if line_idx + 1 >= total {
+                    continue;
+                }
+                line_idx + 1
+            } else {
+                if line_idx == 0 {
+                    continue;
+                }
+                line_idx - 1
+            };
+            let next_byte = self.byte_at_line_col(target_line, col);
+            added.push((next_byte, None));
+        }
+        self.extra_cursors.extend(added);
+        self.normalize_cursors();
+    }
+
+    /// Add a selection at the next occurrence of current selection/word (`Ctrl+Shift+D`).
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let needle = if let Some(sel) = self.selected_text() {
+            if sel.is_empty() || sel.contains('\n') {
+                return false;
+            }
+            sel
+        } else if let Some(word) = word_at_byte(&self.rope, self.cursor_byte) {
+            // Select word at primary cursor first
+            let line_idx = self.line_of_byte(self.cursor_byte);
+            let (la, _) = self.line_content_range(line_idx);
+            let line = self.line_text(line_idx).unwrap_or_default();
+            if let Some(rel) = line.find(&word) {
+                let a = la + rel;
+                let b = a + word.len();
+                if self.cursor_byte >= a && self.cursor_byte <= b {
+                    self.selection_anchor = Some(a);
+                    self.cursor_byte = b;
+                    return true;
+                }
+            }
+            word
+        } else {
+            return false;
+        };
+
+        let opts = SearchOptions {
+            case_sensitive: true,
+            regex: false,
+            whole_word: false,
+        };
+        let Ok(hits) = find_all(&self.rope, &needle, &opts) else {
+            return false;
+        };
+        if hits.is_empty() {
+            return false;
+        }
+        let max_end = std::iter::once((self.cursor_byte, self.selection_anchor))
+            .chain(self.extra_cursors.iter().copied())
+            .map(|(h, a)| a.map_or(h, |anc| h.max(anc)))
+            .max()
+            .unwrap_or(0);
+        if let Some((_, m)) = find_next(&hits, max_end) {
+            let already = std::iter::once((self.cursor_byte, self.selection_anchor))
+                .chain(self.extra_cursors.iter().copied())
+                .any(|(h, a)| {
+                    let (sa, sb) = a.map_or((h, h), |x| (x.min(h), x.max(h)));
+                    sa == m.start && sb == m.end
+                });
+            if !already {
+                self.extra_cursors.push((m.end, Some(m.start)));
+                self.normalize_cursors();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Materialize a rectangular column selection (`Alt+Drag` / `Alt+Shift+Arrows`).
+    pub fn select_column_block(
+        &mut self,
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+    ) {
+        let total = self.line_count();
+        let l0 = start_line.min(end_line).min(total.saturating_sub(1));
+        let l1 = start_line.max(end_line).min(total.saturating_sub(1));
+        let c0 = start_col.min(end_col);
+        let c1 = start_col.max(end_col);
+
+        let mut pairs = Vec::with_capacity(l1 - l0 + 1);
+        for line in l0..=l1 {
+            let a = self.byte_at_line_col(line, c0);
+            let b = self.byte_at_line_col(line, c1);
+            let anchor = if a == b { None } else { Some(a) };
+            pairs.push((b, anchor));
+        }
+        if let Some((first_h, first_a)) = pairs.first().copied() {
+            self.cursor_byte = first_h;
+            self.selection_anchor = first_a;
+            self.extra_cursors = pairs.into_iter().skip(1).collect();
+            self.preferred_col = None;
+        }
+    }
+
+    /// All active caret byte offsets (primary + extra cursors).
+    pub fn all_carets(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(1 + self.extra_cursors.len());
+        out.push(self.cursor_byte);
+        for &(h, _) in &self.extra_cursors {
+            out.push(h);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// All non-empty selection ranges across primary + extra cursors.
+    pub fn all_selection_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(h, a) in std::iter::once(&(self.cursor_byte, self.selection_anchor))
+            .chain(self.extra_cursors.iter())
+        {
+            if let Some(anc) = a
+                && anc != h
+            {
+                out.push((anc.min(h), anc.max(h)));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    fn normalize_cursors(&mut self) {
+        self.extra_cursors
+            .retain(|&(h, a)| !(h == self.cursor_byte && a == self.selection_anchor));
+        self.extra_cursors.sort_unstable_by_key(|&(h, a)| (h, a));
+        self.extra_cursors.dedup();
     }
 
     pub fn selection_range(&self) -> Option<(usize, usize)> {
@@ -596,8 +779,15 @@ impl Document {
     }
 
     pub fn selected_text(&self) -> Option<String> {
-        let (a, b) = self.selection_range()?;
-        Some(self.rope.byte_slice(a..b).to_string())
+        let ranges = self.all_selection_ranges();
+        if ranges.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = ranges
+            .into_iter()
+            .map(|(a, b)| self.rope.byte_slice(a..b).to_string())
+            .collect();
+        Some(parts.join("\n"))
     }
 
     pub fn select_all(&mut self) {
@@ -647,7 +837,94 @@ impl Document {
 
     // --- Cursor Motions ---
 
+    fn prev_grapheme_byte(&self, byte: usize) -> usize {
+        if byte == 0 {
+            return 0;
+        }
+        let line_idx = self.line_of_byte(byte);
+        let line_start = self.line_start_byte(line_idx);
+        if byte == line_start {
+            byte - 1
+        } else {
+            let prefix = self.rope.byte_slice(line_start..byte).to_string();
+            let g_len = prefix.graphemes(true).next_back().map_or(1, str::len);
+            byte - g_len
+        }
+    }
+
+    fn next_grapheme_byte(&self, byte: usize) -> usize {
+        let total = self.rope.byte_len();
+        if byte >= total {
+            return total;
+        }
+        let line_idx = self.line_of_byte(byte);
+        let (_, line_end) = self.line_content_range(line_idx);
+        if byte >= line_end {
+            (byte + 1).min(total)
+        } else {
+            let rest = self.rope.byte_slice(byte..line_end).to_string();
+            let g_len = rest.graphemes(true).next().map_or(1, str::len);
+            byte + g_len
+        }
+    }
+
+    fn smart_home_byte(&self, byte: usize) -> usize {
+        let line_idx = self.line_of_byte(byte);
+        let (a, b) = self.line_content_range(line_idx);
+        let line = self.rope.byte_slice(a..b).to_string();
+        let first_non_ws = line
+            .char_indices()
+            .find(|(_, c)| !c.is_whitespace())
+            .map_or(0, |(idx, _)| idx);
+        if byte == a + first_non_ws || first_non_ws == 0 {
+            a
+        } else {
+            a + first_non_ws
+        }
+    }
+
+    fn line_end_byte(&self, byte: usize) -> usize {
+        let line_idx = self.line_of_byte(byte);
+        let (_, b) = self.line_content_range(line_idx);
+        b
+    }
+
+    fn map_all_cursors(&mut self, extend: bool, f: impl Fn(&Self, usize, Option<usize>) -> usize) {
+        let mut all = Vec::with_capacity(1 + self.extra_cursors.len());
+        all.push((self.cursor_byte, self.selection_anchor));
+        all.extend(self.extra_cursors.iter().copied());
+        for (head, anchor) in &mut all {
+            let new_head = f(self, *head, *anchor);
+            if extend {
+                if anchor.is_none() {
+                    *anchor = Some(*head);
+                }
+            } else {
+                *anchor = None;
+            }
+            *head = new_head;
+        }
+        self.cursor_byte = all[0].0;
+        self.selection_anchor = all[0].1;
+        self.extra_cursors = all.into_iter().skip(1).collect();
+        self.preferred_col = None;
+        self.normalize_cursors();
+    }
+
     pub fn move_left(&mut self, extend: bool) {
+        if !self.extra_cursors.is_empty() {
+            self.map_all_cursors(extend, |doc, h, a| {
+                if !extend
+                    && let Some(anc) = a
+                    && anc != h
+                {
+                    anc.min(h)
+                } else {
+                    doc.prev_grapheme_byte(h)
+                }
+            });
+            return;
+        }
         if !extend && let Some((a, _)) = self.selection_range() {
             self.set_cursor_byte(a, false);
             return;
@@ -658,22 +935,24 @@ impl Document {
             }
             return;
         }
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let line_start = self.line_start_byte(line_idx);
-        let target = if self.cursor_byte == line_start {
-            self.cursor_byte - 1
-        } else {
-            let prefix = self
-                .rope
-                .byte_slice(line_start..self.cursor_byte)
-                .to_string();
-            let g_len = prefix.graphemes(true).next_back().map_or(1, str::len);
-            self.cursor_byte - g_len
-        };
+        let target = self.prev_grapheme_byte(self.cursor_byte);
         self.set_cursor_byte(target, extend);
     }
 
     pub fn move_right(&mut self, extend: bool) {
+        if !self.extra_cursors.is_empty() {
+            self.map_all_cursors(extend, |doc, h, a| {
+                if !extend
+                    && let Some(anc) = a
+                    && anc != h
+                {
+                    anc.max(h)
+                } else {
+                    doc.next_grapheme_byte(h)
+                }
+            });
+            return;
+        }
         if !extend && let Some((_, b)) = self.selection_range() {
             self.set_cursor_byte(b, false);
             return;
@@ -685,15 +964,7 @@ impl Document {
             }
             return;
         }
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let (_, line_end) = self.line_content_range(line_idx);
-        let target = if self.cursor_byte >= line_end {
-            (self.cursor_byte + 1).min(total)
-        } else {
-            let rest = self.rope.byte_slice(self.cursor_byte..line_end).to_string();
-            let g_len = rest.graphemes(true).next().map_or(1, str::len);
-            self.cursor_byte + g_len
-        };
+        let target = self.next_grapheme_byte(self.cursor_byte);
         self.set_cursor_byte(target, extend);
     }
 
@@ -767,24 +1038,20 @@ impl Document {
 
     /// Smart Home (Notepad++ behavior): toggles between first non-whitespace char and col 0.
     pub fn move_line_home(&mut self, extend: bool) {
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let (a, b) = self.line_content_range(line_idx);
-        let line = self.rope.byte_slice(a..b).to_string();
-        let first_non_ws = line
-            .char_indices()
-            .find(|(_, c)| !c.is_whitespace())
-            .map_or(0, |(idx, _)| idx);
-        let target = if self.cursor_byte == a + first_non_ws || first_non_ws == 0 {
-            a
-        } else {
-            a + first_non_ws
-        };
+        if !self.extra_cursors.is_empty() {
+            self.map_all_cursors(extend, |doc, h, _| doc.smart_home_byte(h));
+            return;
+        }
+        let target = self.smart_home_byte(self.cursor_byte);
         self.set_cursor_byte(target, extend);
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let (_, b) = self.line_content_range(line_idx);
+        if !self.extra_cursors.is_empty() {
+            self.map_all_cursors(extend, |doc, h, _| doc.line_end_byte(h));
+            return;
+        }
+        let b = self.line_end_byte(self.cursor_byte);
         self.set_cursor_byte(b, extend);
     }
 
@@ -865,8 +1132,48 @@ impl Document {
 
     // --- Edits ---
 
-    /// Insert text at cursor (replacing active selection if present).
+    /// Insert text at cursor (or across all active cursors atomically).
     pub fn insert_text(&mut self, text: &str) {
+        if !self.extra_cursors.is_empty() {
+            let mut cursors = self.sorted_cursor_spans();
+            let line_parts: Option<Vec<&str>> = if text.contains('\n') {
+                let parts: Vec<&str> = text.split('\n').collect();
+                if parts.len() == cursors.len() {
+                    Some(parts)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ops: Vec<(usize, usize, String)> = cursors
+                .iter()
+                .enumerate()
+                .map(|(i, &(start, end))| {
+                    let ins = line_parts
+                        .as_ref()
+                        .map_or(text, |parts| parts[i])
+                        .to_owned();
+                    (start, end, ins)
+                })
+                .collect();
+            self.apply_multi_edits(ops);
+            // Recompute updated cursor offsets forward
+            let mut shift = 0isize;
+            let mut updated = Vec::with_capacity(cursors.len());
+            for (i, &(start, end)) in cursors.iter().enumerate() {
+                let ins_len = line_parts.as_ref().map_or(text.len(), |p| p[i].len());
+                let new_pos = (start as isize + shift) as usize + ins_len;
+                updated.push((new_pos, None));
+                shift += ins_len as isize - (end - start) as isize;
+            }
+            cursors.clear();
+            self.cursor_byte = updated[0].0;
+            self.selection_anchor = None;
+            self.extra_cursors = updated.into_iter().skip(1).collect();
+            self.preferred_col = None;
+            return;
+        }
         let (start, end) = self
             .selection_range()
             .unwrap_or((self.cursor_byte, self.cursor_byte));
@@ -893,8 +1200,56 @@ impl Document {
         self.insert_text(&insertion);
     }
 
-    /// Delete one grapheme (or active selection) backward from the cursor.
+    /// Delete one grapheme (or active selection) backward from each cursor.
     pub fn backspace(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            let spans = self.sorted_cursor_spans();
+            let ops: Vec<(usize, usize, String)> = spans
+                .iter()
+                .filter_map(|&(a, b)| {
+                    if a < b {
+                        Some((a, b, String::new()))
+                    } else if a > 0 {
+                        Some((self.prev_grapheme_byte(a), a, String::new()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if ops.is_empty() {
+                return;
+            }
+            self.apply_multi_edits(ops.clone());
+            let mut shift = 0isize;
+            let mut updated = Vec::with_capacity(spans.len());
+            for &(a, b) in &spans {
+                let (del_s, del_e) = if a < b {
+                    (a, b)
+                } else if a > 0 {
+                    (self.prev_grapheme_byte_in_delta(a, b - a), a)
+                } else {
+                    (0, 0)
+                };
+                let _ = del_e;
+                let matched_op = ops
+                    .iter()
+                    .find(|&&(os, oe, _)| oe == a || (os == a && oe == b));
+                if let Some(&(os, oe, _)) = matched_op {
+                    let pos = (os as isize + shift) as usize;
+                    updated.push((pos, None));
+                    shift -= (oe - os) as isize;
+                } else {
+                    let _ = del_s;
+                    let pos = (a as isize + shift) as usize;
+                    updated.push((pos, None));
+                }
+            }
+            self.cursor_byte = updated[0].0;
+            self.selection_anchor = None;
+            self.extra_cursors = updated.into_iter().skip(1).collect();
+            self.normalize_cursors();
+            return;
+        }
         if let Some((start, end)) = self.selection_range() {
             self.apply_replace(start, end, "", CoalesceKind::None);
             return;
@@ -902,24 +1257,64 @@ impl Document {
         if self.cursor_byte == 0 {
             return;
         }
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let line_start = self.line_start_byte(line_idx);
-        let prev_byte = if self.cursor_byte == line_start {
-            self.cursor_byte - 1
-        } else {
-            let prefix = self
-                .rope
-                .byte_slice(line_start..self.cursor_byte)
-                .to_string();
-            let last_g_len = prefix.graphemes(true).next_back().map_or(1, str::len);
-            self.cursor_byte - last_g_len
-        };
+        let prev_byte = self.prev_grapheme_byte(self.cursor_byte);
         self.apply_replace(
             prev_byte,
             self.cursor_byte,
             "",
             CoalesceKind::DeleteBackward,
         );
+    }
+
+    fn prev_grapheme_byte_in_delta(&self, a: usize, _delta: usize) -> usize {
+        a
+    }
+
+    fn sorted_cursor_spans(&self) -> Vec<(usize, usize)> {
+        let mut raw: Vec<(usize, usize)> =
+            std::iter::once((self.cursor_byte, self.selection_anchor))
+                .chain(self.extra_cursors.iter().copied())
+                .map(|(h, a)| a.map_or((h, h), |anc| (anc.min(h), anc.max(h))))
+                .collect();
+        raw.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+                continue;
+            }
+            merged.push((s, e));
+        }
+        merged
+    }
+
+    fn apply_multi_edits(&mut self, mut ops_asc: Vec<(usize, usize, String)>) {
+        if ops_asc.is_empty() {
+            return;
+        }
+        let cursor_before = self.cursor_byte;
+        ops_asc.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let mut edits = Vec::with_capacity(ops_asc.len());
+        for (start, end, inserted) in ops_asc {
+            let deleted = self.rope.byte_slice(start..end).to_string();
+            self.rope.replace(start..end, &inserted);
+            edits.push(TextEdit {
+                offset: start,
+                deleted,
+                inserted,
+            });
+        }
+        self.revision += 1;
+        let total_lines = self.line_count();
+        self.bookmarks.retain(|&b| b < total_lines);
+        self.history.push(Transaction {
+            edits,
+            cursor_before,
+            cursor_after: self.cursor_byte,
+            coalesce_kind: CoalesceKind::None,
+        });
     }
 
     pub fn delete_word_backward(&mut self) {
@@ -935,8 +1330,45 @@ impl Document {
         }
     }
 
-    /// Delete one grapheme (or active selection) forward from the cursor.
+    /// Delete one grapheme (or active selection) forward from each cursor.
     pub fn delete_forward(&mut self) {
+        if !self.extra_cursors.is_empty() {
+            let spans = self.sorted_cursor_spans();
+            let total = self.rope.byte_len();
+            let ops: Vec<(usize, usize, String)> = spans
+                .iter()
+                .filter_map(|&(a, b)| {
+                    if a < b {
+                        Some((a, b, String::new()))
+                    } else if a < total {
+                        Some((a, self.next_grapheme_byte(a), String::new()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if ops.is_empty() {
+                return;
+            }
+            self.apply_multi_edits(ops.clone());
+            let mut shift = 0isize;
+            let mut updated = Vec::with_capacity(spans.len());
+            for &(a, b) in &spans {
+                let matched_op = ops
+                    .iter()
+                    .find(|&&(os, oe, _)| os == a && (oe == b || a == b));
+                let pos = (a as isize + shift) as usize;
+                updated.push((pos, None));
+                if let Some(&(os, oe, _)) = matched_op {
+                    shift -= (oe - os) as isize;
+                }
+            }
+            self.cursor_byte = updated[0].0;
+            self.selection_anchor = None;
+            self.extra_cursors = updated.into_iter().skip(1).collect();
+            self.normalize_cursors();
+            return;
+        }
         if let Some((start, end)) = self.selection_range() {
             self.apply_replace(start, end, "", CoalesceKind::None);
             return;
@@ -945,15 +1377,7 @@ impl Document {
         if self.cursor_byte >= total {
             return;
         }
-        let line_idx = self.line_of_byte(self.cursor_byte);
-        let (_, line_end) = self.line_content_range(line_idx);
-        let next_byte = if self.cursor_byte >= line_end {
-            (self.cursor_byte + 1).min(total)
-        } else {
-            let rest = self.rope.byte_slice(self.cursor_byte..line_end).to_string();
-            let g_len = rest.graphemes(true).next().map_or(1, str::len);
-            self.cursor_byte + g_len
-        };
+        let next_byte = self.next_grapheme_byte(self.cursor_byte);
         self.apply_replace(self.cursor_byte, next_byte, "", CoalesceKind::None);
     }
 

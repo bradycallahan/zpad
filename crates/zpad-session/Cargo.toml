@@ -12,3 +12,6 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 zpad-core = { path = "../zpad-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -48,19 +48,42 @@ pub enum MoveKind {
 #[derive(Debug, Clone)]
 pub enum EditorEvent {
     Focus,
-    SetCursor { byte: usize, extend: bool },
+    SetCursor {
+        byte: usize,
+        extend: bool,
+    },
+    AddCursorAt(usize),
+    AddCursorVertical {
+        down: bool,
+    },
+    AddNextOccurrence,
+    ClearExtraCursors,
+    SelectColumnBlock {
+        start_line: usize,
+        start_col: usize,
+        end_line: usize,
+        end_col: usize,
+    },
     SelectWordAt(usize),
     SelectLineAt(usize),
     ToggleBookmark(usize),
     Move(MoveKind, bool),
     InsertText(String),
     InsertNewline,
-    Backspace { word: bool },
-    Delete { word: bool },
-    Indent { unindent: bool },
+    Backspace {
+        word: bool,
+    },
+    Delete {
+        word: bool,
+    },
+    Indent {
+        unindent: bool,
+    },
     DuplicateLine,
     DeleteLine,
-    MoveLine { down: bool },
+    MoveLine {
+        down: bool,
+    },
     ToggleLineComment,
     GotoMatchingBrace,
     Undo,
@@ -78,7 +101,9 @@ struct EditorViewState {
     scroll_x: f32,
     last_click: Option<Click>,
     is_dragging: bool,
+    column_anchor: Option<(usize, usize)>,
     is_dragging_scrollbar: bool,
+    modifiers: keyboard::Modifiers,
     cell_width: f32,
     measured_font_size: f32,
     blink_epoch: Instant,
@@ -97,7 +122,9 @@ impl Default for EditorViewState {
             scroll_x: 0.0,
             last_click: None,
             is_dragging: false,
+            column_anchor: None,
             is_dragging_scrollbar: false,
+            modifiers: keyboard::Modifiers::empty(),
             cell_width: 8.4,
             measured_font_size: 0.0,
             blink_epoch: now,
@@ -330,6 +357,9 @@ where
                     shell.request_redraw();
                 }
             },
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                state.modifiers = *mods;
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
                     shell.publish((self.on_event)(EditorEvent::Focus));
@@ -369,12 +399,33 @@ where
                     }
 
                     let byte = self.byte_at_point(pos, bounds, state, text_origin_x, line_h);
+                    if state.modifiers.alt() {
+                        let col = self.visual_col_at_point(pos, state, bounds, text_origin_x);
+                        state.column_anchor = Some((clicked_line, col));
+                        state.is_dragging = true;
+                        shell.publish((self.on_event)(EditorEvent::SelectColumnBlock {
+                            start_line: clicked_line,
+                            start_col: col,
+                            end_line: clicked_line,
+                            end_col: col,
+                        }));
+                        shell.capture_event();
+                        return;
+                    }
+
+                    if state.modifiers.command() {
+                        shell.publish((self.on_event)(EditorEvent::AddCursorAt(byte)));
+                        shell.capture_event();
+                        return;
+                    }
+
                     match kind {
                         ClickKind::Single => {
+                            state.column_anchor = None;
                             state.is_dragging = true;
                             shell.publish((self.on_event)(EditorEvent::SetCursor {
                                 byte,
-                                extend: false,
+                                extend: state.modifiers.shift(),
                             }));
                         }
                         ClickKind::Double => {
@@ -402,15 +453,29 @@ where
                         (pos.x - bounds.x).max(gutter_w),
                         (pos.y - bounds.y).clamp(0.0, bounds.height),
                     );
-                    let byte = self.byte_at_point(rel, bounds, state, text_origin_x, line_h);
-                    shell.publish((self.on_event)(EditorEvent::SetCursor {
-                        byte,
-                        extend: true,
-                    }));
+                    if let Some((start_line, start_col)) = state.column_anchor {
+                        let end_line = ((state.scroll_line + rel.y / line_h).floor().max(0.0)
+                            as usize)
+                            .min(total_lines.saturating_sub(1));
+                        let end_col = self.visual_col_at_point(rel, state, bounds, text_origin_x);
+                        shell.publish((self.on_event)(EditorEvent::SelectColumnBlock {
+                            start_line,
+                            start_col,
+                            end_line,
+                            end_col,
+                        }));
+                    } else {
+                        let byte = self.byte_at_point(rel, bounds, state, text_origin_x, line_h);
+                        shell.publish((self.on_event)(EditorEvent::SetCursor {
+                            byte,
+                            extend: true,
+                        }));
+                    }
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state.is_dragging = false;
+                state.column_anchor = None;
                 state.is_dragging_scrollbar = false;
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
@@ -523,6 +588,11 @@ where
 
                 if ctrl && shift && !alt {
                     match key.as_ref() {
+                        Key::Character("d") | Key::Character("D") => {
+                            shell.publish((self.on_event)(EditorEvent::AddNextOccurrence));
+                            shell.capture_event();
+                            return;
+                        }
                         Key::Named(key::Named::ArrowUp) => {
                             shell.publish((self.on_event)(EditorEvent::MoveLine { down: false }));
                             shell.capture_event();
@@ -535,6 +605,34 @@ where
                         }
                         _ => {}
                     }
+                }
+
+                if ctrl && alt && !shift {
+                    match key.as_ref() {
+                        Key::Named(key::Named::ArrowUp) => {
+                            shell.publish((self.on_event)(EditorEvent::AddCursorVertical {
+                                down: false,
+                            }));
+                            shell.capture_event();
+                            return;
+                        }
+                        Key::Named(key::Named::ArrowDown) => {
+                            shell.publish((self.on_event)(EditorEvent::AddCursorVertical {
+                                down: true,
+                            }));
+                            shell.capture_event();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
+                if matches!(key.as_ref(), Key::Named(key::Named::Escape))
+                    && self.doc.cursor_count() > 1
+                {
+                    shell.publish((self.on_event)(EditorEvent::ClearExtraCursors));
+                    shell.capture_event();
+                    return;
                 }
 
                 match key.as_ref() {
@@ -668,7 +766,8 @@ where
         let visible_count = ((bounds.height + y_sub) / line_h).ceil() as usize + 1;
         let total_lines = self.doc.line_count();
         let active_line_idx = self.doc.cursor_position().line - 1;
-        let selection = self.doc.selection_range();
+        let selections = self.doc.all_selection_ranges();
+        let all_carets = self.doc.all_carets();
 
         // 1. Backgrounds
         renderer.fill_quad(
@@ -808,31 +907,30 @@ where
 
                     let (line_start_byte, line_end_byte) = self.doc.line_content_range(*line_idx);
 
-                    // Selection highlight
-                    if let Some((sel_a, sel_b)) = selection
-                        && sel_a <= line_end_byte
-                        && sel_b >= line_start_byte
-                    {
-                        let local_a = sel_a.saturating_sub(line_start_byte).min(line_str.len());
-                        let local_b = sel_b.saturating_sub(line_start_byte).min(line_str.len());
-                        let x0 = text_origin_x
-                            + visual_column_of(&line_str[..local_a]) as f32 * state.cell_width;
-                        let mut x1 = text_origin_x
-                            + visual_column_of(&line_str[..local_b]) as f32 * state.cell_width;
-                        if sel_b > line_end_byte {
-                            x1 += state.cell_width * 0.6;
-                        }
-                        if x1 > x0 {
-                            renderer.fill_quad(
-                                Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(x0, y),
-                                        Size::new(x1 - x0, line_h),
-                                    ),
-                                    ..Quad::default()
-                                },
-                                Background::Color(p.bg_selection),
-                            );
+                    // Selection highlights (supports multi-cursor & column mode)
+                    for &(sel_a, sel_b) in &selections {
+                        if sel_a <= line_end_byte && sel_b >= line_start_byte {
+                            let local_a = sel_a.saturating_sub(line_start_byte).min(line_str.len());
+                            let local_b = sel_b.saturating_sub(line_start_byte).min(line_str.len());
+                            let x0 = text_origin_x
+                                + visual_column_of(&line_str[..local_a]) as f32 * state.cell_width;
+                            let mut x1 = text_origin_x
+                                + visual_column_of(&line_str[..local_b]) as f32 * state.cell_width;
+                            if sel_b > line_end_byte {
+                                x1 += state.cell_width * 0.6;
+                            }
+                            if x1 > x0 {
+                                renderer.fill_quad(
+                                    Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x0, y),
+                                            Size::new(x1 - x0, line_h),
+                                        ),
+                                        ..Quad::default()
+                                    },
+                                    Background::Color(p.bg_selection),
+                                );
+                            }
                         }
                     }
 
@@ -978,26 +1076,29 @@ where
                         );
                     }
 
-                    // Blinking caret
-                    if self.focused && state.window_focused && *line_idx == active_line_idx {
+                    // Blinking carets (primary + multi-cursors)
+                    if self.focused && state.window_focused {
                         let elapsed = state.now.duration_since(state.blink_epoch).as_millis();
                         if (elapsed / CARET_BLINK_MS).is_multiple_of(2) {
-                            let cur_byte = self.doc.cursor_byte();
-                            let rel_byte = cur_byte
-                                .saturating_sub(line_start_byte)
-                                .min(line_str.len());
-                            let caret_col = visual_column_of(&line_str[..rel_byte]);
-                            let cx = text_origin_x + caret_col as f32 * state.cell_width;
-                            renderer.fill_quad(
-                                Quad {
-                                    bounds: Rectangle::new(
-                                        Point::new(cx, y + 2.0),
-                                        Size::new(2.0, (line_h - 4.0).max(4.0)),
-                                    ),
-                                    ..Quad::default()
-                                },
-                                Background::Color(p.accent_primary),
-                            );
+                            for &cur_byte in &all_carets {
+                                if cur_byte >= line_start_byte && cur_byte <= line_end_byte {
+                                    let rel_byte = cur_byte
+                                        .saturating_sub(line_start_byte)
+                                        .min(line_str.len());
+                                    let caret_col = visual_column_of(&line_str[..rel_byte]);
+                                    let cx = text_origin_x + caret_col as f32 * state.cell_width;
+                                    renderer.fill_quad(
+                                        Quad {
+                                            bounds: Rectangle::new(
+                                                Point::new(cx, y + 2.0),
+                                                Size::new(2.0, (line_h - 4.0).max(4.0)),
+                                            ),
+                                            ..Quad::default()
+                                        },
+                                        Background::Color(p.accent_primary),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -1056,6 +1157,17 @@ where
 }
 
 impl<'a, Message> EditorView<'a, Message> {
+    fn visual_col_at_point(
+        &self,
+        local_pos: Point,
+        state: &EditorViewState,
+        bounds: Rectangle,
+        text_origin_x: f32,
+    ) -> usize {
+        let rel_x = (bounds.x + local_pos.x - text_origin_x + state.scroll_x).max(0.0);
+        (rel_x / state.cell_width).round() as usize
+    }
+
     fn byte_at_point(
         &self,
         local_pos: Point,

@@ -15,7 +15,10 @@ pub use encoding::{LineEnding, TextEncoding};
 pub use search::{
     DiskSearchHit, SearchError, SearchMatch, SearchOptions, find_in_files, word_at_byte,
 };
-pub use transforms::{CaseMode, SortMode, SummaryStats, TransformError, summarize_text};
+pub use transforms::{
+    CaseMode, HashAlgorithm, SortMode, SummaryStats, TransformError, compute_hash,
+    current_datetime_string, shuffle_lines, summarize_text,
+};
 
 #[cfg(test)]
 mod tests {
@@ -227,5 +230,39 @@ mod tests {
         assert_eq!(stats.lines, 2);
         assert_eq!(stats.words, 3);
         assert_eq!(stats.chars_no_spaces, 11);
+
+        assert_eq!(
+            sort_lines("log10\nlog2\nlog1\n", SortMode::NaturalAsc),
+            "log1\nlog2\nlog10\n"
+        );
+        assert_eq!(
+            compute_hash("abc", HashAlgorithm::Sha256),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            compute_hash("abc", HashAlgorithm::Md5),
+            "900150983cd24fb0d6963f7d28e17f72"
+        );
+        assert!(current_datetime_string().len() >= 19);
+    }
+
+    #[test]
+    fn multicursor_and_column_block_atomic_undo() {
+        let mut doc = Document::from_text(
+            "3",
+            "cols.txt",
+            None,
+            "foo=1\nbar=2\nbaz=3\n",
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+        );
+        doc.select_column_block(0, 0, 2, 3);
+        assert_eq!(doc.cursor_count(), 3);
+        doc.insert_text("var");
+        assert_eq!(doc.text(), "var=1\nvar=2\nvar=3\n");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "foo=1\nbar=2\nbaz=3\n");
+        assert!(doc.redo());
+        assert_eq!(doc.text(), "var=1\nvar=2\nvar=3\n");
     }
 }

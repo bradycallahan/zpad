@@ -1,6 +1,8 @@
 //! `zpad-session`: Crash-safe scratchpad persistence, portable mode resolution,
 //! and atomic session snapshots for Zpad.
 
+pub mod ipc;
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};

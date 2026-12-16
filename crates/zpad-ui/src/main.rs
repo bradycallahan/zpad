@@ -1,10 +1,12 @@
 //! Zpad — Fast, zero-bloat native Rust text editor & scratchpad.
 
 mod editor_widget;
+mod hex_view;
 mod icons;
 mod theme;
 
 use editor_widget::{EditorEvent, EditorView, MoveKind};
+use hex_view::HexView;
 use iced::keyboard::{self, Key, key};
 use iced::widget::{
     button, column, container, image, mouse_area, operation, row, scrollable, space, stack, text,
@@ -24,10 +26,11 @@ use theme::{
 };
 use zpad_core::search::{SearchOptions, find_in_files, find_next, find_prev, word_at_byte};
 use zpad_core::transforms::{
-    CaseMode, SortMode, ascii_to_hex, base64_decode, base64_encode, convert_case,
-    deduplicate_consecutive_lines, deduplicate_lines, eol_to_space, hex_to_ascii, json_minify,
-    json_pretty, leading_spaces_to_tabs, remove_empty_lines, reverse_lines, sort_lines,
-    summarize_text, tabs_to_spaces, trim_lines, url_decode, url_encode, xml_minify, xml_pretty,
+    CaseMode, HashAlgorithm, SortMode, ascii_to_hex, base64_decode, base64_encode, compute_hash,
+    convert_case, current_datetime_string, deduplicate_consecutive_lines, deduplicate_lines,
+    eol_to_space, hex_to_ascii, json_minify, json_pretty, leading_spaces_to_tabs,
+    remove_empty_lines, reverse_lines, shuffle_lines, sort_lines, summarize_text, tabs_to_spaces,
+    trim_lines, url_decode, url_encode, xml_minify, xml_pretty,
 };
 use zpad_core::{DiffReport, DiffTag, Document, LineEnding, SearchMatch, TextEncoding, diff_texts};
 use zpad_highlight::{HighlightCache, SyntaxLanguage};
@@ -37,6 +40,23 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/zpad-64.png");
 const TITLE_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/icons/zpad-32.png");
 
 fn main() -> iced::Result {
+    let new_window = std::env::args_os().skip(1).any(|a| a == "--new-window");
+    if !new_window {
+        let cli_paths: Vec<PathBuf> = std::env::args_os()
+            .skip(1)
+            .filter_map(|a| {
+                if a.to_string_lossy().starts_with('-') {
+                    None
+                } else {
+                    Some(PathBuf::from(a))
+                }
+            })
+            .collect();
+        if zpad_session::ipc::try_forward_to_running(&cli_paths) {
+            return Ok(());
+        }
+    }
+
     let icon = iced::window::icon::from_file_data(APP_ICON_PNG, None).ok();
 
     iced::application(ZpadApp::boot, ZpadApp::update, ZpadApp::view)
@@ -76,6 +96,8 @@ enum TransformKind {
     SortNumericAsc,
     SortNumericDesc,
     SortLengthAsc,
+    SortNaturalAsc,
+    ShuffleLines,
     ReverseLines,
     DedupLines,
     DedupConsecutive,
@@ -94,6 +116,10 @@ enum TransformKind {
     JsonMinify,
     XmlPretty,
     XmlMinify,
+    HashMd5,
+    HashSha1,
+    HashSha256,
+    HashSha512,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +156,12 @@ enum Message {
     ToggleMenu(MenuKind),
     CloseMenu,
     Editor(EditorEvent),
+    SplitPaneEditor(bool, EditorEvent),
+    InsertDateTime,
+    ToggleHexView,
+    ToggleSplitView,
+    FocusSplitPane(bool),
+    IpcOpenPaths(Vec<PathBuf>),
     TriggerMenuPaste,
     PasteClipboard(Option<String>),
     SelectTab(usize),
@@ -243,6 +275,9 @@ enum PaletteAction {
     ZoomReset,
     CycleEol,
     CycleEncoding,
+    InsertDateTime,
+    ToggleHexView,
+    ToggleSplitView,
     SetPlainText,
     SetAutoSyntax,
     SetLanguage(String),
@@ -303,6 +338,10 @@ struct ZpadApp {
     search_results: Vec<SearchResultHit>,
     show_results_panel: bool,
     compare_view: Option<CompareState>,
+    hex_mode: bool,
+    hex_bytes_cache: Vec<u8>,
+    split_tab: Option<usize>,
+    secondary_focused: bool,
     status_notice: Option<(String, bool)>,
     modifiers: keyboard::Modifiers,
     find_input_id: iced::widget::Id,
@@ -408,6 +447,10 @@ impl ZpadApp {
             search_results: Vec::new(),
             show_results_panel: false,
             compare_view: None,
+            hex_mode: false,
+            hex_bytes_cache: Vec::new(),
+            split_tab: None,
+            secondary_focused: false,
             status_notice: notice,
             modifiers: keyboard::Modifiers::empty(),
             find_input_id: iced::widget::Id::unique(),
@@ -439,6 +482,7 @@ impl ZpadApp {
                 }
                 _ => None,
             }),
+            Subscription::run(ipc_subscription),
         ];
         if self.tail_monitoring {
             subs.push(window::frames().map(|_| Message::TailTick));
@@ -501,7 +545,70 @@ impl ZpadApp {
             }
             Message::Editor(ev) => {
                 self.open_menu = None;
+                self.secondary_focused = false;
                 return self.handle_editor_event(ev);
+            }
+            Message::SplitPaneEditor(is_sec, ev) => {
+                self.open_menu = None;
+                self.secondary_focused = is_sec;
+                return self.handle_editor_event(ev);
+            }
+            Message::InsertDateTime => {
+                self.open_menu = None;
+                let stamp = current_datetime_string();
+                let idx = self.focused_tab_idx();
+                self.tabs[idx].insert_text(&stamp);
+                self.after_doc_edit();
+                self.status_notice = Some((format!("Inserted {stamp}"), false));
+            }
+            Message::ToggleHexView => {
+                self.open_menu = None;
+                self.compare_view = None;
+                self.hex_mode = !self.hex_mode;
+                if self.hex_mode {
+                    self.refresh_hex_cache();
+                    self.status_notice = Some(("Hex Viewer mode".to_owned(), false));
+                } else {
+                    self.editor_focused = true;
+                    self.status_notice = Some(("Text Editor mode".to_owned(), false));
+                }
+            }
+            Message::ToggleSplitView => {
+                self.open_menu = None;
+                self.compare_view = None;
+                self.hex_mode = false;
+                if self.split_tab.is_some() {
+                    self.split_tab = None;
+                    self.secondary_focused = false;
+                    self.status_notice = Some(("Split view closed".to_owned(), false));
+                } else {
+                    let sec = if self.tabs.len() > 1 {
+                        (self.active_tab + 1) % self.tabs.len()
+                    } else {
+                        self.active_tab
+                    };
+                    self.split_tab = Some(sec);
+                    self.secondary_focused = false;
+                    self.status_notice =
+                        Some(("Split view opened (F8 to close)".to_owned(), false));
+                }
+            }
+            Message::FocusSplitPane(is_sec) => {
+                self.open_menu = None;
+                if self.split_tab.is_some() {
+                    self.secondary_focused = is_sec;
+                    self.editor_focused = true;
+                }
+            }
+            Message::IpcOpenPaths(paths) => {
+                self.compare_view = None;
+                self.hex_mode = false;
+                for path in paths {
+                    self.open_path(path);
+                }
+                if let Some(id) = self.window_id {
+                    return window::gain_focus(id);
+                }
             }
             Message::TriggerMenuPaste => {
                 self.open_menu = None;
@@ -510,17 +617,23 @@ impl ZpadApp {
             Message::PasteClipboard(maybe_txt) => {
                 if let Some(txt) = maybe_txt {
                     let normalized = txt.replace("\r\n", "\n").replace('\r', "\n");
-                    self.tabs[self.active_tab].insert_text(&normalized);
+                    let idx = self.focused_tab_idx();
+                    self.tabs[idx].insert_text(&normalized);
                     self.after_doc_edit();
                 }
             }
             Message::SelectTab(idx) => {
                 self.open_menu = None;
                 if idx < self.tabs.len() {
-                    self.active_tab = idx;
+                    if self.split_tab.is_some() && self.secondary_focused {
+                        self.split_tab = Some(idx);
+                    } else {
+                        self.active_tab = idx;
+                    }
                     self.tail_monitoring = false;
                     self.compare_view = None;
                     self.editor_focused = true;
+                    self.refresh_hex_cache();
                     self.persist_session();
                     if self.show_find && !self.find_query.is_empty() {
                         self.refresh_matches();
@@ -930,6 +1043,13 @@ impl ZpadApp {
                 return self.execute_palette_action(action);
             }
             Message::CloseOverlays => {
+                let had_overlay = self.open_menu.is_some()
+                    || self.show_find
+                    || self.show_replace
+                    || self.show_find_in_files
+                    || self.show_goto
+                    || self.show_palette
+                    || self.distraction_free;
                 self.open_menu = None;
                 self.show_find = false;
                 self.show_replace = false;
@@ -939,6 +1059,10 @@ impl ZpadApp {
                 self.distraction_free = false;
                 self.editor_focused = true;
                 self.status_notice = None;
+                if !had_overlay {
+                    let idx = self.focused_tab_idx();
+                    self.tabs[idx].clear_extra_cursors();
+                }
             }
             Message::FindQueryChanged(q) => {
                 self.find_query = q;
@@ -1080,7 +1204,7 @@ impl ZpadApp {
             }
             Message::ApplyTransform(kind) => {
                 self.open_menu = None;
-                self.apply_transform(kind);
+                return self.apply_transform(kind);
             }
             Message::DismissNotice => {
                 self.status_notice = None;
@@ -1215,6 +1339,18 @@ impl ZpadApp {
                     } else if alt && matches!(key.as_ref(), Key::Character("z")) {
                         self.show_whitespace = !self.show_whitespace;
                         self.show_eol = self.show_whitespace;
+                    } else if matches!(key.as_ref(), Key::Named(key::Named::F5))
+                        && !ctrl
+                        && !alt
+                        && !shift
+                    {
+                        return self.update(Message::InsertDateTime);
+                    } else if matches!(key.as_ref(), Key::Named(key::Named::F8))
+                        && !ctrl
+                        && !alt
+                        && !shift
+                    {
+                        return self.update(Message::ToggleSplitView);
                     } else if matches!(key.as_ref(), Key::Named(key::Named::F11)) {
                         return self.update(Message::ToggleFullscreen);
                     } else if matches!(key.as_ref(), Key::Named(key::Named::F12)) {
@@ -1275,6 +1411,9 @@ impl ZpadApp {
             PaletteAction::ZoomReset => self.update(Message::ZoomStep(0)),
             PaletteAction::CycleEol => self.update(Message::CycleLineEnding),
             PaletteAction::CycleEncoding => self.update(Message::CycleEncoding),
+            PaletteAction::InsertDateTime => self.update(Message::InsertDateTime),
+            PaletteAction::ToggleHexView => self.update(Message::ToggleHexView),
+            PaletteAction::ToggleSplitView => self.update(Message::ToggleSplitView),
             PaletteAction::SetPlainText => {
                 self.update(Message::SetLanguage(SyntaxLanguage::PlainText))
             }
@@ -1316,6 +1455,11 @@ impl ZpadApp {
                 "Edit: Toggle Line Comment",
                 "Ctrl+Q",
                 PaletteAction::ToggleComment,
+            ),
+            cmd(
+                "Edit: Insert Date / Time",
+                "F5",
+                PaletteAction::InsertDateTime,
             ),
             cmd(
                 "Edit: UPPERCASE",
@@ -1410,6 +1554,16 @@ impl ZpadApp {
             cmd("View: Monitoring (Tail -f)", "", PaletteAction::ToggleTail),
             cmd("View: Document Summary", "", PaletteAction::ShowSummary),
             cmd(
+                "View: Toggle Hex Viewer Mode",
+                "",
+                PaletteAction::ToggleHexView,
+            ),
+            cmd(
+                "View: Toggle Split View",
+                "F8",
+                PaletteAction::ToggleSplitView,
+            ),
+            cmd(
                 "View: Toggle Dark / Light Theme",
                 "",
                 PaletteAction::ToggleTheme,
@@ -1458,6 +1612,16 @@ impl ZpadApp {
                 "Tools: Sort Lines (By Length)",
                 "",
                 PaletteAction::Transform(TransformKind::SortLengthAsc),
+            ),
+            cmd(
+                "Tools: Sort Lines (Natural Asc)",
+                "",
+                PaletteAction::Transform(TransformKind::SortNaturalAsc),
+            ),
+            cmd(
+                "Tools: Shuffle / Randomize Lines",
+                "",
+                PaletteAction::Transform(TransformKind::ShuffleLines),
             ),
             cmd(
                 "Tools: Reverse Lines",
@@ -1549,6 +1713,26 @@ impl ZpadApp {
                 "",
                 PaletteAction::Transform(TransformKind::XmlMinify),
             ),
+            cmd(
+                "Tools: Compute MD5 Hash",
+                "",
+                PaletteAction::Transform(TransformKind::HashMd5),
+            ),
+            cmd(
+                "Tools: Compute SHA-1 Hash",
+                "",
+                PaletteAction::Transform(TransformKind::HashSha1),
+            ),
+            cmd(
+                "Tools: Compute SHA-256 Hash",
+                "",
+                PaletteAction::Transform(TransformKind::HashSha256),
+            ),
+            cmd(
+                "Tools: Compute SHA-512 Hash",
+                "",
+                PaletteAction::Transform(TransformKind::HashSha512),
+            ),
         ];
 
         for lang in [
@@ -1593,11 +1777,10 @@ impl ZpadApp {
     }
 
     fn handle_editor_event(&mut self, ev: EditorEvent) -> Task<Message> {
-        let lang_prefix = comment_prefix_for(
-            &self.tab_languages[self.active_tab],
-            self.tabs[self.active_tab].path(),
-        );
-        let doc = &mut self.tabs[self.active_tab];
+        let tab_idx = self.focused_tab_idx();
+        let lang_prefix =
+            comment_prefix_for(&self.tab_languages[tab_idx], self.tabs[tab_idx].path());
+        let doc = &mut self.tabs[tab_idx];
         match ev {
             EditorEvent::Focus => {
                 self.editor_focused = true;
@@ -1605,6 +1788,33 @@ impl ZpadApp {
             EditorEvent::SetCursor { byte, extend } => {
                 self.editor_focused = true;
                 doc.set_cursor_byte(byte, extend);
+            }
+            EditorEvent::AddCursorAt(byte) => {
+                self.editor_focused = true;
+                doc.add_cursor_at(byte);
+            }
+            EditorEvent::AddCursorVertical { down } => {
+                self.editor_focused = true;
+                doc.add_cursor_vertical(down);
+            }
+            EditorEvent::AddNextOccurrence => {
+                self.editor_focused = true;
+                if !doc.add_next_occurrence() {
+                    self.status_notice = Some(("No more matching occurrences".to_owned(), false));
+                }
+            }
+            EditorEvent::ClearExtraCursors => {
+                self.editor_focused = true;
+                doc.clear_extra_cursors();
+            }
+            EditorEvent::SelectColumnBlock {
+                start_line,
+                start_col,
+                end_line,
+                end_col,
+            } => {
+                self.editor_focused = true;
+                doc.select_column_block(start_line, start_col, end_line, end_col);
             }
             EditorEvent::SelectWordAt(byte) => {
                 self.editor_focused = true;
@@ -1720,9 +1930,27 @@ impl ZpadApp {
     }
 
     fn after_doc_edit(&mut self) {
+        self.refresh_hex_cache();
         self.persist_session();
         if self.show_find && !self.find_query.is_empty() {
             self.refresh_matches();
+        }
+    }
+
+    fn focused_tab_idx(&self) -> usize {
+        if let Some(sec) = self.split_tab
+            && self.secondary_focused
+            && sec < self.tabs.len()
+        {
+            return sec;
+        }
+        self.active_tab.min(self.tabs.len().saturating_sub(1))
+    }
+
+    fn refresh_hex_cache(&mut self) {
+        if self.hex_mode {
+            let idx = self.focused_tab_idx();
+            self.hex_bytes_cache = self.tabs[idx].to_bytes();
         }
     }
 
@@ -1739,8 +1967,9 @@ impl ZpadApp {
     fn view(&self) -> Element<'_, Message> {
         let p = ZpadPalette::for_mode(self.theme_mode);
         let dark_mode = self.theme_mode == ThemeMode::SlateDark;
-        let active_doc = &self.tabs[self.active_tab];
-        let active_lang = &self.tab_languages[self.active_tab];
+        let focused_idx = self.focused_tab_idx();
+        let active_doc = &self.tabs[focused_idx];
+        let active_lang = &self.tab_languages[focused_idx];
 
         let mut main_col = column![];
 
@@ -2163,20 +2392,79 @@ impl ZpadApp {
                 .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)));
         }
 
-        // 4. Primary Workspace: Side-by-Side Diff OR Virtualized EditorView
+        // 4. Primary Workspace: Side-by-Side Diff OR Hex Viewer OR Split View OR Single EditorView
+        let canvas_focused = self.editor_focused
+            && self.open_menu.is_none()
+            && !self.show_palette
+            && !self.show_find
+            && !self.show_goto;
         if let Some(ref cmp) = self.compare_view {
             main_col = main_col.push(self.build_compare_view(cmp, p));
+        } else if self.hex_mode {
+            let hex_banner = container(
+                row![
+                    text(format!(
+                        "HEX VIEWER — {} ({})",
+                        active_doc.title(),
+                        format_bytes(self.hex_bytes_cache.len())
+                    ))
+                    .font(Font::MONOSPACE)
+                    .size(metrics::CAPTION_FONT_SIZE)
+                    .color(p.text_secondary),
+                    space().width(Length::Fill),
+                    button(text("Back to Text Editor").size(metrics::CAPTION_FONT_SIZE))
+                        .padding([2, 8])
+                        .style(subtle_button_style(p, false))
+                        .on_press(Message::ToggleHexView),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 12])
+            .width(Length::Fill)
+            .style(chrome_bar_style(p));
+            main_col = main_col
+                .push(hex_banner)
+                .push(container(space().width(Length::Fill).height(1.0)).style(divider_style(p)))
+                .push(HexView::new(&self.hex_bytes_cache, p, self.font_size));
+        } else if let Some(sec_idx) = self.split_tab.filter(|&i| i < self.tabs.len()) {
+            let primary_doc = &self.tabs[self.active_tab];
+            let primary_lang = &self.tab_languages[self.active_tab];
+            let sec_doc = &self.tabs[sec_idx];
+            let sec_lang = &self.tab_languages[sec_idx];
+
+            let primary_pane = self.build_split_pane(
+                false,
+                primary_doc,
+                primary_lang,
+                canvas_focused && !self.secondary_focused,
+                dark_mode,
+                p,
+            );
+            let secondary_pane = self.build_split_pane(
+                true,
+                sec_doc,
+                sec_lang,
+                canvas_focused && self.secondary_focused,
+                dark_mode,
+                p,
+            );
+
+            main_col = main_col.push(
+                row![
+                    primary_pane,
+                    container(space().width(1.0).height(Length::Fill)).style(divider_style(p)),
+                    secondary_pane,
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            );
         } else {
             let editor_widget: Element<'_, Message> = EditorView::new(
                 active_doc,
                 p,
                 dark_mode,
                 self.font_size,
-                self.editor_focused
-                    && self.open_menu.is_none()
-                    && !self.show_palette
-                    && !self.show_find
-                    && !self.show_goto,
+                canvas_focused,
                 self.show_whitespace,
                 self.show_eol,
                 active_lang,
@@ -2229,6 +2517,29 @@ impl ZpadApp {
                         .font(Font::MONOSPACE)
                         .size(metrics::CAPTION_FONT_SIZE)
                         .color(p.accent_primary),
+                );
+            }
+
+            if active_doc.cursor_count() > 1 {
+                left_status = left_status.push(
+                    text(format!("{} cursors", active_doc.cursor_count()))
+                        .font(Font::MONOSPACE)
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(p.accent_primary),
+                );
+            }
+
+            if self.hex_mode {
+                left_status = left_status.push(
+                    button(
+                        text("HEX")
+                            .font(Font::MONOSPACE)
+                            .size(metrics::CAPTION_FONT_SIZE)
+                            .color(p.accent_primary),
+                    )
+                    .padding([0, 4])
+                    .style(ghost_button_style(p))
+                    .on_press(Message::ToggleHexView),
                 );
             }
 
@@ -2657,6 +2968,13 @@ impl ZpadApp {
                     Message::Editor(EditorEvent::ToggleLineComment),
                     p
                 ),
+                menu_item(
+                    "Add Next Occurrence",
+                    "Ctrl+Shift+D",
+                    Message::Editor(EditorEvent::AddNextOccurrence),
+                    p
+                ),
+                menu_item("Insert Date / Time", "F5", Message::InsertDateTime, p),
                 menu_sep(p),
                 menu_item(
                     "UPPERCASE",
@@ -2823,6 +3141,26 @@ impl ZpadApp {
                 menu_item("Cycle Syntax Language", "", Message::CycleLanguage, p),
                 menu_item("Document Summary...", "", Message::ShowSummary, p),
                 menu_item(
+                    if self.split_tab.is_some() {
+                        "✓ Split View (Side-by-Side)"
+                    } else {
+                        "Split View (Side-by-Side)"
+                    },
+                    "F8",
+                    Message::ToggleSplitView,
+                    p,
+                ),
+                menu_item(
+                    if self.hex_mode {
+                        "✓ Hex Viewer Mode"
+                    } else {
+                        "Hex Viewer Mode"
+                    },
+                    "",
+                    Message::ToggleHexView,
+                    p,
+                ),
+                menu_item(
                     "Command Palette...",
                     "Ctrl+Shift+P",
                     Message::OpenCommandPalette,
@@ -2870,6 +3208,18 @@ impl ZpadApp {
                     "Sort Lines (By Length)",
                     "",
                     Message::ApplyTransform(TransformKind::SortLengthAsc),
+                    p
+                ),
+                menu_item(
+                    "Sort Lines (Natural Asc)",
+                    "",
+                    Message::ApplyTransform(TransformKind::SortNaturalAsc),
+                    p
+                ),
+                menu_item(
+                    "Shuffle / Randomize Lines",
+                    "",
+                    Message::ApplyTransform(TransformKind::ShuffleLines),
                     p
                 ),
                 menu_item(
@@ -2983,6 +3333,31 @@ impl ZpadApp {
                     Message::ApplyTransform(TransformKind::XmlMinify),
                     p
                 ),
+                menu_sep(p),
+                menu_item(
+                    "Hash: MD5 (Copy)",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashMd5),
+                    p
+                ),
+                menu_item(
+                    "Hash: SHA-1 (Copy)",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha1),
+                    p
+                ),
+                menu_item(
+                    "Hash: SHA-256 (Copy)",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha256),
+                    p
+                ),
+                menu_item(
+                    "Hash: SHA-512 (Copy)",
+                    "",
+                    Message::ApplyTransform(TransformKind::HashSha512),
+                    p
+                ),
             ]
             .spacing(2)
             .into(),
@@ -3069,11 +3444,24 @@ impl ZpadApp {
             self.tabs.push(Document::new_untitled(id, title));
             self.tab_languages.push(SyntaxLanguage::Auto);
             self.active_tab = 0;
-        } else if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        } else if self.active_tab > idx {
-            self.active_tab -= 1;
+            self.split_tab = None;
+            self.secondary_focused = false;
+        } else {
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if self.active_tab > idx {
+                self.active_tab -= 1;
+            }
+            if let Some(sec) = self.split_tab {
+                if sec == idx {
+                    self.split_tab = None;
+                    self.secondary_focused = false;
+                } else if sec > idx {
+                    self.split_tab = Some(sec - 1);
+                }
+            }
         }
+        self.refresh_hex_cache();
         self.editor_focused = true;
         self.persist_session();
     }
@@ -3108,6 +3496,7 @@ impl ZpadApp {
                 }
                 self.tail_monitoring = false;
                 self.editor_focused = true;
+                self.refresh_hex_cache();
                 self.status_notice = Some((format!("Opened {}", path.display()), false));
                 self.persist_session();
             }
@@ -3312,10 +3701,95 @@ impl ZpadApp {
         }
     }
 
-    fn apply_transform(&mut self, kind: TransformKind) {
-        let doc = &mut self.tabs[self.active_tab];
+    fn build_split_pane<'a>(
+        &'a self,
+        is_secondary: bool,
+        doc: &'a Document,
+        lang: &'a SyntaxLanguage,
+        focused: bool,
+        dark_mode: bool,
+        p: ZpadPalette,
+    ) -> Element<'a, Message> {
+        let top_rule: Element<'a, Message> = if focused {
+            container(space().width(Length::Fill).height(2.0))
+                .style(accent_rule_style(p))
+                .into()
+        } else {
+            container(space().width(Length::Fill).height(1.0))
+                .style(divider_style(p))
+                .into()
+        };
+
+        let header = container(
+            button(
+                row![
+                    text(doc.title())
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(if focused {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        }),
+                    space().width(Length::Fill),
+                    text(if is_secondary { "View 2" } else { "View 1" })
+                        .size(metrics::CAPTION_FONT_SIZE)
+                        .color(if focused {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        }),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 10])
+            .width(Length::Fill)
+            .style(ghost_button_style(p))
+            .on_press(Message::FocusSplitPane(is_secondary)),
+        )
+        .width(Length::Fill)
+        .style(chrome_bar_style(p));
+
+        let editor: Element<'a, Message> = EditorView::new(
+            doc,
+            p,
+            dark_mode,
+            self.font_size,
+            focused,
+            self.show_whitespace,
+            self.show_eol,
+            lang,
+            &self.highlight_cache,
+            if self.show_find { &self.matches } else { &[] },
+            self.active_match_idx,
+            move |ev| Message::SplitPaneEditor(is_secondary, ev),
+        )
+        .into();
+
+        column![top_rule, header, editor]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn apply_transform(&mut self, kind: TransformKind) -> Task<Message> {
+        let idx = self.focused_tab_idx();
+        let doc = &mut self.tabs[idx];
         let selected = doc.selected_text();
         let src = selected.clone().unwrap_or_else(|| doc.text());
+
+        let hash_alg = match kind {
+            TransformKind::HashMd5 => Some(("MD5", HashAlgorithm::Md5)),
+            TransformKind::HashSha1 => Some(("SHA-1", HashAlgorithm::Sha1)),
+            TransformKind::HashSha256 => Some(("SHA-256", HashAlgorithm::Sha256)),
+            TransformKind::HashSha512 => Some(("SHA-512", HashAlgorithm::Sha512)),
+            _ => None,
+        };
+        if let Some((label, alg)) = hash_alg {
+            let digest = compute_hash(&src, alg);
+            self.status_notice = Some((format!("{label}: {digest} (copied)"), false));
+            return clipboard::write(digest);
+        }
+
         let res: Result<String, String> = match kind {
             TransformKind::CaseUpper => Ok(convert_case(&src, CaseMode::Upper)),
             TransformKind::CaseLower => Ok(convert_case(&src, CaseMode::Lower)),
@@ -3330,6 +3804,8 @@ impl ZpadApp {
             TransformKind::SortNumericAsc => Ok(sort_lines(&src, SortMode::NumericAsc)),
             TransformKind::SortNumericDesc => Ok(sort_lines(&src, SortMode::NumericDesc)),
             TransformKind::SortLengthAsc => Ok(sort_lines(&src, SortMode::LengthAsc)),
+            TransformKind::SortNaturalAsc => Ok(sort_lines(&src, SortMode::NaturalAsc)),
+            TransformKind::ShuffleLines => Ok(shuffle_lines(&src)),
             TransformKind::ReverseLines => Ok(reverse_lines(&src)),
             TransformKind::DedupLines => Ok(deduplicate_lines(&src)),
             TransformKind::DedupConsecutive => Ok(deduplicate_consecutive_lines(&src)),
@@ -3348,6 +3824,10 @@ impl ZpadApp {
             TransformKind::JsonMinify => json_minify(&src).map_err(|e| e.to_string()),
             TransformKind::XmlPretty => Ok(xml_pretty(&src)),
             TransformKind::XmlMinify => Ok(xml_minify(&src)),
+            TransformKind::HashMd5
+            | TransformKind::HashSha1
+            | TransformKind::HashSha256
+            | TransformKind::HashSha512 => unreachable!(),
         };
 
         match res {
@@ -3364,6 +3844,7 @@ impl ZpadApp {
                 self.status_notice = Some((err, true));
             }
         }
+        Task::none()
     }
 
     fn persist_session(&self) {
@@ -3478,6 +3959,32 @@ fn fresh_tab_id(seq: usize) -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("tab-{ms}-{seq}")
+}
+
+fn ipc_subscription() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(
+        32,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            if let Some(rx) = zpad_session::ipc::spawn_ipc_listener() {
+                std::thread::Builder::new()
+                    .name("zpad-ipc-bridge".to_owned())
+                    .spawn(move || {
+                        while let Ok(paths) = rx.recv() {
+                            while let Err(err) =
+                                output.try_send(Message::IpcOpenPaths(paths.clone()))
+                            {
+                                if err.is_disconnected() {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    })
+                    .ok();
+            }
+            std::future::pending::<()>().await;
+        },
+    )
 }
 
 fn format_bytes(bytes: usize) -> String {

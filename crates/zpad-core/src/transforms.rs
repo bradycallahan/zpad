@@ -2,8 +2,13 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use md5::Md5;
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use time::OffsetDateTime;
 
 #[derive(Debug, Error)]
 pub enum TransformError {
@@ -27,7 +32,71 @@ pub enum SortMode {
     CaseInsensitiveAsc,
     NumericAsc,
     NumericDesc,
+    NaturalAsc,
     LengthAsc,
+}
+
+/// Cryptographic hash algorithms (Notepad++ `Tools -> Hash`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashAlgorithm {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+/// Compute lowercase hex digest for `input`.
+pub fn compute_hash(input: &str, algo: HashAlgorithm) -> String {
+    let bytes = input.as_bytes();
+    match algo {
+        HashAlgorithm::Md5 => format_hex_digest(&Md5::digest(bytes)),
+        HashAlgorithm::Sha1 => format_hex_digest(&Sha1::digest(bytes)),
+        HashAlgorithm::Sha256 => format_hex_digest(&Sha256::digest(bytes)),
+        HashAlgorithm::Sha512 => format_hex_digest(&Sha512::digest(bytes)),
+    }
+}
+
+fn format_hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Format current local date & time (`YYYY-MM-DD HH:MM:SS`) for Notepad++ `F5`.
+pub fn current_datetime_string() -> String {
+    let dt = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
+}
+
+/// Shuffle lines using a time-seeded xorshift64 Fisher-Yates shuffle.
+pub fn shuffle_lines(input: &str) -> String {
+    let had_trailing = input.ends_with('\n');
+    let mut lines: Vec<&str> = input.lines().collect();
+    if lines.len() <= 1 {
+        return input.to_owned();
+    }
+    let mut state = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15u64, |d| d.as_nanos() as u64 | 1);
+    for i in (1..lines.len()).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let j = (state as usize) % (i + 1);
+        lines.swap(i, j);
+    }
+    join_with_trailing(&lines, had_trailing)
 }
 
 /// Case transformation modes (Notepad++ `Edit -> Convert Case to`).
@@ -174,9 +243,53 @@ pub fn sort_lines(input: &str, mode: SortMode) -> String {
                     .then_with(|| a.cmp(b))
             });
         }
+        SortMode::NaturalAsc => {
+            lines.sort_unstable_by(|a, b| natural_cmp(a, b));
+        }
     }
 
     join_with_trailing(&lines, had_trailing_newline)
+}
+
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
+
+    while ia < ba.len() && ib < bb.len() {
+        if ba[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+            let ea = ba[ia..]
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .map_or(ba.len(), |r| ia + r);
+            let eb = bb[ib..]
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .map_or(bb.len(), |r| ib + r);
+            let na: u128 = a[ia..ea].parse().unwrap_or(u128::MAX);
+            let nb: u128 = b[ib..eb].parse().unwrap_or(u128::MAX);
+            let ord = na.cmp(&nb).then_with(|| (ea - ia).cmp(&(eb - ib)));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia = ea;
+            ib = eb;
+        } else {
+            let ca = a[ia..].chars().next().unwrap();
+            let cb = b[ib..].chars().next().unwrap();
+            let ord = ca
+                .to_lowercase()
+                .cmp(cb.to_lowercase())
+                .then_with(|| ca.cmp(&cb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            ia += ca.len_utf8();
+            ib += cb.len_utf8();
+        }
+    }
+    ba.len().cmp(&bb.len())
 }
 
 /// Deduplicate lines while preserving first-seen order.

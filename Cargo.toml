@@ -20,13 +20,25 @@ chardetng = "1.0"
 crop = "0.4"
 encoding_rs = "0.8"
 iced = { version = "0.14", features = ["image", "advanced"] }
+md-5 = "0.10"
 memchr = "2.7"
 regex = "1.11"
 rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
 similar = "2"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 tempfile = "3.14"
 thiserror = "2.0"
+time = { version = "0.3", features = ["local-offset", "formatting"] }
 unicode-segmentation = "1.12"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_UI_WindowsAndMessaging",
+] }

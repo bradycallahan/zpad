@@ -26,7 +26,7 @@
 - [ ] **Rename / Move File on Disk** & **Move to Recycle Bin**
 - [ ] **External File Change Watcher** (non-modal prompt when an open disk file changes externally)
 - [x] **Monitoring (`Tail -f`) Mode** (`View -> Monitoring (Tail -f)` auto-reloads & follows EOF)
-- [ ] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`, `--wait`)
+- [~] **Single-Instance Named Pipe IPC** (`zpad file.txt` hands off to existing window, `--new-window`; `--wait` modal block pending)
 - [ ] **Print / Export HTML-RTF**
 
 ---
@@ -38,7 +38,7 @@
 - [x] **Cycle Tabs** (`Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageUp`, `Ctrl+PageDown`)
 - [x] **Always on Top** (`View -> Always on Top`)
 - [x] **Full Screen (`F11`)** & **Distraction-Free / Post-It Mode (`F12`)**
-- [ ] **Split View (Clone / Move to Other View)** — dual side-by-side independent editor panes
+- [x] **Split View (`F8`)** — dual side-by-side independent editor panes with per-pane scroll and focus indicator
 - [ ] **Tab Context Menu** (right-click tab for Close Others, Copy Path, Open Folder, Move)
 - [ ] **Tab Drag Reordering & Pinning**
 
@@ -56,9 +56,9 @@
 - [x] **Move Line Up / Down (`Ctrl+Shift+Up` / `Ctrl+Shift+Down`)**
 - [x] **Toggle Line Comment (`Ctrl+Q`)**
 - [x] **Copy Current File Path / File Name / Directory to Clipboard**
-- [ ] **Multi-Cursor Editing** (`Ctrl+Click`, `Ctrl+Alt+Up/Down`, `Add Next Occurrence`)
-- [ ] **Column / Block Selection Mode** (`Alt+Drag`, `Alt+Shift+Arrows`, virtual space, Column Editor `Alt+C`)
-- [ ] **Insert Date / Time** (`F5` / `Edit -> Insert`)
+- [x] **Multi-Cursor Editing** (`Ctrl+Click`, `Ctrl+Alt+Up/Down`, `Ctrl+Shift+D` Add Next Occurrence, `Escape` collapse, atomic undo/redo)
+- [~] **Column / Block Selection Mode** (`Alt+Drag` rectangular block selection shipped; `Alt+Shift+Arrows`, virtual space, Column Editor `Alt+C` pending)
+- [x] **Insert Date / Time** (`F5` / `Edit -> Insert Date / Time`)
 
 ---
 
@@ -71,7 +71,7 @@
 - [x] **Trim Leading / Trailing / Both Whitespace**
 - [x] **Reverse Lines**, **Join Lines**, **Split Lines**, **EOL to Space**
 - [x] **Tab ↔ Space Conversion** (`Tab to Space`, `Leading Space to Tab`)
-- [ ] **Natural Sort** (`1, 2, 10` ahead of `1, 10, 2`) & **Shuffle / Randomize Lines**
+- [x] **Natural Sort** (`1, 2, 10` ahead of `1, 10, 2`) & **Shuffle / Randomize Lines**
 
 ---
 
@@ -99,7 +99,7 @@
 - [ ] **Soft Word Wrap** (with visual wrap-continuation layout & cursor mapping)
 - [ ] **Code Folding** (brace/indent folding margins)
 - [ ] **Document Map** (miniature overview strip for large logs)
-- [ ] **Hex Viewer / Editor Mode** (virtualized offset + hex + ASCII pane)
+- [~] **Hex Viewer / Editor Mode** (virtualized `HexView` offset + 16-byte hex + ASCII pane shipped; byte-level hex editing pending)
 
 ---
 
@@ -111,7 +111,7 @@
 - [x] **Base64 Encode / Decode** & **URL Percent Encode / Decode**
 - [x] **ASCII ↔ Hex Conversion**
 - [x] **JSON Pretty-Print / Minify** & **XML Pretty-Print / Minify**
-- [ ] **Cryptographic Hash Tools** (`MD5`, `SHA-1`, `SHA-256`, `SHA-512` of text/selection/file)
+- [x] **Cryptographic Hash Tools** (`MD5`, `SHA-1`, `SHA-256`, `SHA-512` of text/selection copied to clipboard)
 - [ ] **Side-by-Side Diff Upgrades**: Character-level inline diff highlights & synchronized dual scrolling (basic side-by-side Compare is `[x]`)
 
 ---

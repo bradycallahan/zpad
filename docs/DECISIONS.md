@@ -31,3 +31,11 @@ Record every major stack, dependency, and design choice here so agents understan
 - **Status**: Accepted
 - **Decision**: Isolate syntax highlighting in `crates/zpad-highlight` using `syntect 5.3` (`default-fancy` pure-Rust `fancy-regex`, zero Oniguruma C build) with 128-line state checkpoints and strict circuit breakers (`10 MB` file cap, `4,096 B` line cap). Implement side-by-side tab comparison in `zpad-core::diff` using `similar 2.x`.
 - **Rationale**: Delivers out-of-the-box highlighting across ~100+ languages with clean Windows MSVC compilation and zero full-file stall risk.
+
+## ADR-006: Single-Instance Named Pipe IPC & Split/Hex Architecture
+- **Status**: Accepted
+- **Decision**:
+  - Implement per-user Windows Named Pipe IPC (`\\.\pipe\zpad-ipc-<username>-v1` via `windows-sys` `CreateNamedPipeW`) in `zpad-session::ipc`, bridged into `zpad-ui` via `iced::Subscription::run` + `iced::stream::channel` (zero idle wakeups). Bypass handoff with `--new-window`.
+  - Store additional carets/selections inside `zpad_core::Document` with reverse-order atomic edits (`apply_multi_edits`) so multi-cursor typing, backspace, deletion, and rectangular `Alt+Drag` block edits undo/redo in a single history step.
+  - Keep `HexView` virtualized directly over a cached `&[u8]` slice (`16` bytes/row) alongside `Split View` dual `EditorView` instances driven by `focused_tab_idx()`.
+- **Rationale**: Zero idle CPU for background IPC, strict undo/redo consistency across multi-cursor edits inside headless `zpad-core`, and instant rendering on multi-megabyte documents without allocating per-line/per-row widget trees.
